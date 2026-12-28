@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from datetime import date, datetime
 import json
+import logging
 import os
+import re
 from typing import Any
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 STAGES: list[str] = [
     "New",
@@ -168,10 +172,167 @@ def compute_pipeline_summary(deals: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+CLOSED_STAGES: tuple[str, ...] = ("Closed-Won", "Closed-Lost")
+
+
+def classify_followup(
+    deal: dict[str, Any],
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Classify a deal's follow-up status using the local server date.
+
+    Returns:
+        {
+            "status": "overdue" | "due_today" | "upcoming" | "no_follow_up",
+            "days_overdue": int (> 0 when overdue, otherwise 0),
+            "follow_up_date": str (normalized YYYY-MM-DD, or "" when absent/invalid/closed),
+        }
+    """
+    ref_today = today or date.today()
+    stage = str(deal.get("stage") or "").strip()
+    if stage in CLOSED_STAGES:
+        return {
+            "status": "no_follow_up",
+            "days_overdue": 0,
+            "follow_up_date": "",
+        }
+
+    raw_date = deal.get("follow_up_date")
+    parsed_date: date | None = None
+    if isinstance(raw_date, datetime):
+        parsed_date = raw_date.astimezone().date() if raw_date.tzinfo else raw_date.date()
+    elif isinstance(raw_date, date):
+        parsed_date = raw_date
+    elif isinstance(raw_date, str):
+        cleaned = raw_date.strip()
+        if cleaned:
+            try:
+                parsed_date = date.fromisoformat(cleaned)
+            except ValueError:
+                try:
+                    dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+                    parsed_date = dt.astimezone().date() if dt.tzinfo else dt.date()
+                except (ValueError, TypeError, OverflowError):
+                    parsed_date = None
+
+    if parsed_date is None:
+        return {
+            "status": "no_follow_up",
+            "days_overdue": 0,
+            "follow_up_date": "",
+        }
+
+    delta_days = (ref_today - parsed_date).days
+    normalized_date = parsed_date.isoformat()
+
+    if delta_days > 0:
+        return {
+            "status": "overdue",
+            "days_overdue": delta_days,
+            "follow_up_date": normalized_date,
+        }
+    if delta_days == 0:
+        return {
+            "status": "due_today",
+            "days_overdue": 0,
+            "follow_up_date": normalized_date,
+        }
+    return {
+        "status": "upcoming",
+        "days_overdue": 0,
+        "follow_up_date": normalized_date,
+    }
+
+
+_SYSTEM_NOTE_PREFIXES: tuple[str, ...] = (
+    "deal created in stage ",
+    "stage moved:",
+    "imported via csv",
+    "synced from project 1a quote",
+)
+_QUOTE_PREFIX_RE = re.compile(r"^\[QN-\d+\]\s*", re.IGNORECASE)
+_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.IGNORECASE | re.DOTALL)
+
+
+def _filter_customer_note(note: Any) -> str:
+    """Exclude internal/system activity notes before passing context to Gemini."""
+    if not isinstance(note, str):
+        return ""
+    cleaned = _QUOTE_PREFIX_RE.sub("", note.strip()).strip()
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    if any(lowered.startswith(prefix) for prefix in _SYSTEM_NOTE_PREFIXES):
+        return ""
+    return cleaned
+
+
+def _strip_json_fences(text: str) -> str:
+    """Strip surrounding markdown JSON code fences if present."""
+    match = _JSON_FENCE_RE.match(text)
+    return match.group(1).strip() if match else text.strip()
+
+
+def _parse_gemini_draft(payload: Any) -> tuple[str, str] | None:
+    """Safely validate Gemini JSON response and extract (subject, body)."""
+    if not isinstance(payload, dict):
+        logger.warning("Gemini response payload is not a JSON object")
+        return None
+
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        logger.warning("Gemini response missing valid candidates list")
+        return None
+
+    content = candidates[0].get("content")
+    if not isinstance(content, dict):
+        logger.warning("Gemini response missing valid content object")
+        return None
+
+    parts = content.get("parts")
+    if not isinstance(parts, list) or not parts or not isinstance(parts[0], dict):
+        logger.warning("Gemini response missing valid parts list")
+        return None
+
+    raw_text = parts[0].get("text")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        logger.warning("Gemini response text is missing or not a string")
+        return None
+
+    try:
+        parsed = json.loads(_strip_json_fences(raw_text))
+    except json.JSONDecodeError as exc:
+        logger.warning("Gemini response text is not valid JSON: %s", exc.msg)
+        return None
+
+    if not isinstance(parsed, dict):
+        logger.warning("Gemini parsed JSON is not an object")
+        return None
+
+    subject = parsed.get("subject")
+    body = parsed.get("body")
+    if not isinstance(subject, str) or not isinstance(body, str):
+        logger.warning("Gemini draft subject/body must be strings")
+        return None
+
+    if "\r" in subject or "\n" in subject:
+        logger.warning("Gemini draft subject rejected due to CR/LF characters")
+        return None
+
+    subject_clean = subject.strip()
+    body_clean = body.strip()
+    if not subject_clean or not body_clean:
+        logger.warning("Gemini draft subject or body is empty after stripping")
+        return None
+
+    return subject_clean, body_clean
+
+
 def generate_followup_draft(deal: dict[str, Any], template_type: str = "auto") -> dict[str, str]:
     """Lightweight follow-up draft generator personalized from deal context."""
-    name = deal.get("name") or "there"
-    first_name = name.split()[0]
+    raw_name = str(deal.get("name") or "").strip()
+    name_parts = raw_name.split()
+    first_name = name_parts[0] if name_parts else "there"
     company = deal.get("company") or "your team"
     service = deal.get("service_name") or "your project"
     stage = deal.get("stage") or "New"
@@ -211,9 +372,10 @@ def generate_followup_draft(deal: dict[str, Any], template_type: str = "auto") -
         )
     elif template_type == "closing":
         subject = f"Next steps to kick off {service} for {company}"
+        opening = f"{note_line}we" if note_line else "We"
         body = (
             f"Hi {first_name},\n\n"
-            f"{note_line}we have the delivery team ready to start on {company}'s {service} engagement "
+            f"{opening} have the delivery team ready to start on {company}'s {service} engagement "
             f"(INR {value:,.0f}). Let me know once you're ready to finalize the kickoff date.\n\n"
             f"Best regards,\nTeam Qwerty Nova"
         )
@@ -236,15 +398,25 @@ def generate_ai_followup_draft(deal: dict[str, Any], template_type: str = "auto"
     if not api_key:
         return {**fallback, "mode": "template"}
 
+    filtered_note = _filter_customer_note(deal.get("latest_note"))
+    context = {
+        "name": deal.get("name"),
+        "company": deal.get("company"),
+        "service": deal.get("service_name"),
+        "stage": deal.get("stage"),
+        "deal_value_inr": deal.get("deal_value"),
+        "latest_note": filtered_note,
+        "template_type": fallback["template_type"],
+    }
     prompt = (
         "Write a concise, friendly B2B sales follow-up email for Qwerty Nova. "
         'Return strict JSON: {"subject": "...", "body": "..."}. '
-        f"Deal context: {json.dumps({'name': deal.get('name'), 'company': deal.get('company'), 'service': deal.get('service_name'), 'stage': deal.get('stage'), 'deal_value_inr': deal.get('deal_value'), 'latest_note': deal.get('latest_note'), 'template_type': fallback['template_type']})}"
+        f"Deal context: {json.dumps(context)}"
     )
     try:
         res = httpx.post(
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
-            params={"key": api_key},
+            headers={"x-goog-api-key": api_key},
             json={
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0.4},
@@ -252,15 +424,25 @@ def generate_ai_followup_draft(deal: dict[str, Any], template_type: str = "auto"
             timeout=8.0,
         )
         res.raise_for_status()
-        text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-        parsed = json.loads(text)
-        if parsed.get("subject") and parsed.get("body"):
+        parsed = _parse_gemini_draft(res.json())
+        if parsed is not None:
+            subject, body = parsed
             return {
                 "template_type": fallback["template_type"],
-                "subject": str(parsed["subject"]),
-                "body": str(parsed["body"]),
+                "subject": subject,
+                "body": body,
                 "mode": "gemini-ai",
             }
-    except Exception:
-        pass
+    except httpx.HTTPStatusError as exc:
+        logger.warning(
+            "Gemini API returned HTTP %s; falling back to template draft",
+            exc.response.status_code,
+        )
+    except Exception as exc:
+        message = str(exc).replace(api_key, "[REDACTED]")
+        logger.warning(
+            "Gemini follow-up draft failed (%s): %s; falling back to template draft",
+            type(exc).__name__,
+            message,
+        )
     return {**fallback, "mode": "template"}

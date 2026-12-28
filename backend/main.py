@@ -14,7 +14,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .db import database_url, db_session, enrich_deal, init_db, next_lead_id, now_iso, sync_1a_quotes_pg
-from .logic import KAEVRON_SERVICES, STAGES, compute_pipeline_summary, generate_ai_followup_draft
+from .logic import (
+    KAEVRON_SERVICES,
+    STAGES,
+    classify_followup,
+    compute_pipeline_summary,
+    generate_ai_followup_draft,
+)
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
@@ -214,6 +220,47 @@ def pipeline_summary() -> dict:
             sync_1a_quotes_pg(conn)
         rows = conn.execute("SELECT * FROM crm_deals").fetchall()
         return compute_pipeline_summary([dict(r) for r in rows])
+
+
+@app.get("/api/follow-ups")
+def list_follow_ups() -> list[dict]:
+    status_priority = {"overdue": 0, "due_today": 1, "upcoming": 2}
+    items: list[dict] = []
+
+    with db_session() as (conn, is_pg):
+        if is_pg:
+            sync_1a_quotes_pg(conn)
+        rows = conn.execute("SELECT * FROM crm_deals").fetchall()
+
+    for row in rows:
+        deal = dict(row)
+        classification = classify_followup(deal)
+        status = classification["status"]
+        if status not in status_priority:
+            continue
+
+        items.append(
+            {
+                "deal_id": deal["id"],
+                "name": deal["name"],
+                "company": deal["company"],
+                "email": deal["email"],
+                "phone": deal["phone"],
+                "stage": deal["stage"],
+                "follow_up_date": classification["follow_up_date"],
+                "status": status,
+                "days_overdue": classification["days_overdue"],
+            }
+        )
+
+    items.sort(
+        key=lambda item: (
+            status_priority[item["status"]],
+            item["follow_up_date"],
+            item["deal_id"],
+        )
+    )
+    return items
 
 
 @app.post("/api/leads/import")
