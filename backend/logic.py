@@ -136,10 +136,11 @@ def compute_pipeline_summary(deals: list[dict[str, Any]]) -> dict[str, Any]:
             open_pipeline_total += value
             weighted_pipeline_total += weighted
 
-        source = (deal.get("source") or "Unknown").strip() or "Unknown"
-        if source not in by_source:
-            by_source[source] = {
-                "source": source,
+        raw_source = str(deal.get("source") or "").strip() or "Unknown"
+        source_key = raw_source.casefold()
+        if source_key not in by_source:
+            by_source[source_key] = {
+                "source": raw_source,
                 "total_deals": 0,
                 "won_deals": 0,
                 "lost_deals": 0,
@@ -147,7 +148,7 @@ def compute_pipeline_summary(deals: list[dict[str, Any]]) -> dict[str, Any]:
                 "won_revenue": 0.0,
                 "conversion_rate": 0.0,
             }
-        src = by_source[source]
+        src = by_source[source_key]
         src["total_deals"] += 1
         if stage == "Closed-Won":
             src["won_deals"] += 1
@@ -159,6 +160,7 @@ def compute_pipeline_summary(deals: list[dict[str, Any]]) -> dict[str, Any]:
 
     for src in by_source.values():
         total = src["total_deals"]
+        src["won_revenue"] = round(src["won_revenue"], 2)
         src["conversion_rate"] = round((src["won_deals"] / total) * 100, 1) if total else 0.0
 
     return {
@@ -168,7 +170,10 @@ def compute_pipeline_summary(deals: list[dict[str, Any]]) -> dict[str, Any]:
         "closed_won_revenue": round(won_revenue_total, 2),
         "closed_lost_value": round(lost_revenue_total, 2),
         "by_stage": list(by_stage.values()),
-        "by_source": sorted(by_source.values(), key=lambda x: x["total_deals"], reverse=True),
+        "by_source": sorted(
+            by_source.values(),
+            key=lambda x: (-x["total_deals"], -x["won_revenue"], x["source"].casefold()),
+        ),
     }
 
 

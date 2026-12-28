@@ -10,7 +10,11 @@ from unittest.mock import MagicMock, patch
 import httpx
 from fastapi.testclient import TestClient
 
-from backend.logic import generate_ai_followup_draft, generate_followup_draft
+from backend.logic import (
+    compute_pipeline_summary,
+    generate_ai_followup_draft,
+    generate_followup_draft,
+)
 
 
 class TestCrmApi(unittest.TestCase):
@@ -281,6 +285,149 @@ class TestAiFollowupDraft(unittest.TestCase):
                     generate_ai_followup_draft(deal)
                 context = self._extract_prompt_context(mock_post)
                 self.assertEqual(context["latest_note"], expected_note)
+
+
+class TestSourceConversionAnalytics(unittest.TestCase):
+    """Unit and API tests for source conversion analytics."""
+
+    def test_empty_dataset_returns_empty_by_source(self) -> None:
+        summary = compute_pipeline_summary([])
+        self.assertEqual(summary["total_deals"], 0)
+        self.assertEqual(summary["closed_won_revenue"], 0.0)
+        self.assertEqual(summary["by_source"], [])
+
+    def test_multiple_sources_mixed_and_zero_conversions(self) -> None:
+        deals = [
+            {"source": "Referral", "stage": "Closed-Won", "deal_value": 100000.1},
+            {"source": "Referral", "stage": "Closed-Won", "deal_value": 50000.2},
+            {"source": "Referral", "stage": "Proposal Sent", "deal_value": 80000},
+            {"source": "LinkedIn", "stage": "Closed-Lost", "deal_value": 60000},
+            {"source": "LinkedIn", "stage": "New", "deal_value": 40000},
+            {"source": "Website", "stage": "Closed-Won", "deal_value": 75000},
+        ]
+        summary = compute_pipeline_summary(deals)
+        by_source = {item["source"]: item for item in summary["by_source"]}
+
+        self.assertEqual(
+            by_source["Referral"],
+            {
+                "source": "Referral",
+                "total_deals": 3,
+                "won_deals": 2,
+                "lost_deals": 0,
+                "open_deals": 1,
+                "won_revenue": 150000.3,
+                "conversion_rate": 66.7,
+            },
+        )
+        self.assertEqual(
+            by_source["LinkedIn"],
+            {
+                "source": "LinkedIn",
+                "total_deals": 2,
+                "won_deals": 0,
+                "lost_deals": 1,
+                "open_deals": 1,
+                "won_revenue": 0.0,
+                "conversion_rate": 0.0,
+            },
+        )
+        self.assertEqual(
+            by_source["Website"],
+            {
+                "source": "Website",
+                "total_deals": 1,
+                "won_deals": 1,
+                "lost_deals": 0,
+                "open_deals": 0,
+                "won_revenue": 75000.0,
+                "conversion_rate": 100.0,
+            },
+        )
+        self.assertEqual(
+            [item["source"] for item in summary["by_source"]],
+            ["Referral", "LinkedIn", "Website"],
+        )
+
+    def test_missing_empty_and_whitespace_sources_group_as_unknown(self) -> None:
+        deals = [
+            {"source": None, "stage": "Closed-Won", "deal_value": 50000},
+            {"source": "", "stage": "New", "deal_value": 30000},
+            {"source": "   ", "stage": "Closed-Lost", "deal_value": 20000},
+        ]
+        summary = compute_pipeline_summary(deals)
+        self.assertEqual(len(summary["by_source"]), 1)
+        self.assertEqual(
+            summary["by_source"][0],
+            {
+                "source": "Unknown",
+                "total_deals": 3,
+                "won_deals": 1,
+                "lost_deals": 1,
+                "open_deals": 1,
+                "won_revenue": 50000.0,
+                "conversion_rate": 33.3,
+            },
+        )
+
+    def test_case_insensitive_source_grouping(self) -> None:
+        deals = [
+            {"source": "Website", "stage": "Closed-Won", "deal_value": 100000},
+            {"source": "website", "stage": "New", "deal_value": 50000},
+            {"source": "  WEBSITE  ", "stage": "Closed-Lost", "deal_value": 40000},
+        ]
+        summary = compute_pipeline_summary(deals)
+        self.assertEqual(len(summary["by_source"]), 1)
+        src = summary["by_source"][0]
+        self.assertEqual(src["source"], "Website")
+        self.assertEqual(src["total_deals"], 3)
+        self.assertEqual(src["won_deals"], 1)
+        self.assertEqual(src["lost_deals"], 1)
+        self.assertEqual(src["open_deals"], 1)
+        self.assertEqual(src["won_revenue"], 100000.0)
+        self.assertEqual(src["conversion_rate"], 33.3)
+
+    def test_api_pipeline_summary_uses_live_database_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            env_updates = {
+                "DATABASE_URL": "",
+                "QN_SEED_DEMO": "0",
+                "CRM_DB_PATH": str(Path(tmp_dir) / "analytics_test.sqlite3"),
+            }
+            with patch.dict(os.environ, env_updates, clear=False):
+                from backend.main import app
+
+                with TestClient(app) as client:
+                    empty_res = client.get("/api/pipeline/summary")
+                    self.assertEqual(empty_res.status_code, 200)
+                    self.assertEqual(empty_res.json()["total_deals"], 0)
+                    self.assertEqual(empty_res.json()["by_source"], [])
+
+                    created_deals = [
+                        {"name": "A", "company": "Co A", "source": "Referral", "deal_value": 120000, "stage": "Closed-Won"},
+                        {"name": "B", "company": "Co B", "source": "referral", "deal_value": 80000, "stage": "Contacted"},
+                        {"name": "C", "company": "Co C", "source": "Cold Outreach", "deal_value": 50000, "stage": "Closed-Lost"},
+                        # POST /api/deals normalizes blank/whitespace source to "Website"
+                        {"name": "D", "company": "Co D", "source": "   ", "deal_value": 60000, "stage": "New"},
+                    ]
+                    for payload in created_deals:
+                        res = client.post("/api/deals", json=payload)
+                        self.assertEqual(res.status_code, 201)
+
+                    summary_res = client.get("/api/pipeline/summary")
+                    self.assertEqual(summary_res.status_code, 200)
+                    by_source = {item["source"]: item for item in summary_res.json()["by_source"]}
+
+                    self.assertEqual(set(by_source.keys()), {"Referral", "Cold Outreach", "Website"})
+                    self.assertEqual(by_source["Referral"]["total_deals"], 2)
+                    self.assertEqual(by_source["Referral"]["won_deals"], 1)
+                    self.assertEqual(by_source["Referral"]["won_revenue"], 120000.0)
+                    self.assertEqual(by_source["Referral"]["conversion_rate"], 50.0)
+                    self.assertEqual(by_source["Cold Outreach"]["won_deals"], 0)
+                    self.assertEqual(by_source["Cold Outreach"]["conversion_rate"], 0.0)
+                    self.assertEqual(by_source["Website"]["total_deals"], 1)
+                    self.assertEqual(by_source["Website"]["won_deals"], 0)
+                    self.assertEqual(by_source["Website"]["conversion_rate"], 0.0)
 
 
 if __name__ == "__main__":
