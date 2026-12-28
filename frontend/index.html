@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Qwerty Nova — SMB Sales CRM (Project 2A)</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <span class="brand-badge">QWERTY NOVA · PROJECT 2A</span>
+      <h1>SMB Sales CRM &amp; Pipeline</h1>
+    </div>
+    <div class="topbar-actions">
+      <button id="btn-new-deal" class="btn btn-primary">+ New Deal</button>
+      <label class="btn btn-secondary file-btn">
+        Import CSV
+        <input id="csv-upload" type="file" accept=".csv" hidden />
+      </label>
+      <button id="btn-sync-1a" class="btn btn-secondary">Sync 1A Quotes</button>
+      <a href="/api/leads/export" class="btn btn-secondary">Export CSV</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- KPI Forecast Strip -->
+    <section class="kpi-grid" aria-label="Pipeline metrics">
+      <div class="kpi-card">
+        <span class="kpi-label">Weighted Pipeline</span>
+        <strong id="kpi-weighted" class="kpi-value">₹0</strong>
+        <span class="kpi-sub">Open deals × stage %</span>
+      </div>
+      <div class="kpi-card kpi-won">
+        <span class="kpi-label">Closed-Won Revenue</span>
+        <strong id="kpi-won" class="kpi-value">₹0</strong>
+        <span class="kpi-sub">Shown separately</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Open Pipeline (Raw)</span>
+        <strong id="kpi-open" class="kpi-value">₹0</strong>
+        <span class="kpi-sub">Unweighted open deals</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Total Deals</span>
+        <strong id="kpi-count" class="kpi-value">0</strong>
+        <span class="kpi-sub">Active + closed</span>
+      </div>
+    </section>
+
+    <!-- Visual Deal Pipeline (Kanban) -->
+    <section>
+      <div class="section-head">
+        <h2>Deal Pipeline</h2>
+        <span id="status-msg" class="status-msg"></span>
+      </div>
+      <div id="kanban-board" class="kanban-board"></div>
+    </section>
+
+    <!-- Bottom Analytics & Follow-Up Reminders -->
+    <section class="bottom-grid">
+      <div class="panel">
+        <h3>Due &amp; Overdue Follow-Ups</h3>
+        <div id="followups-list" class="list-stack"></div>
+      </div>
+      <div class="panel">
+        <h3>Source Conversion Analytics</h3>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Source</th>
+              <th>Deals</th>
+              <th>Won</th>
+              <th>Conv. Rate</th>
+              <th>Won Revenue</th>
+            </tr>
+          </thead>
+          <tbody id="source-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Deal Detail Drawer -->
+  <aside id="deal-drawer" class="drawer hidden" aria-hidden="true">
+    <div class="drawer-content">
+      <div class="drawer-head">
+        <div>
+          <span id="drawer-lead-id" class="muted"></span>
+          <h2 id="drawer-title">Deal Details</h2>
+        </div>
+        <button id="btn-close-drawer" class="btn-icon" aria-label="Close">&times;</button>
+      </div>
+
+      <div class="drawer-section">
+        <p><strong>Contact:</strong> <span id="drawer-contact"></span></p>
+        <p><strong>Service:</strong> <span id="drawer-service"></span> · <strong>Source:</strong> <span id="drawer-source"></span></p>
+        <p><strong>Deal Value:</strong> <span id="drawer-value"></span></p>
+        <p><strong>Lead Score:</strong> <span id="drawer-score" class="score-pill"></span></p>
+      </div>
+
+      <div class="drawer-section form-row">
+        <label>
+          Stage
+          <select id="drawer-stage"></select>
+        </label>
+        <label>
+          Follow-Up Date
+          <input id="drawer-followup" type="date" />
+        </label>
+        <button id="btn-save-deal" class="btn btn-primary">Save Changes</button>
+      </div>
+
+      <div class="drawer-section">
+        <h3>Follow-Up Draft Automator</h3>
+        <div class="inline-row">
+          <select id="draft-template">
+            <option value="auto">Auto (by stage)</option>
+            <option value="intro">Intro</option>
+            <option value="proposal_followup">Proposal Follow-Up</option>
+            <option value="closing">Closing</option>
+            <option value="checkin">Check-In</option>
+          </select>
+          <button id="btn-gen-draft" class="btn btn-secondary">Generate Draft</button>
+        </div>
+        <input id="draft-subject" class="draft-input" placeholder="Email subject..." readonly />
+        <textarea id="draft-body" class="draft-textarea" rows="5" placeholder="Click Generate Draft to personalize a follow-up..."></textarea>
+      </div>
+
+      <div class="drawer-section">
+        <h3>Activity Timeline</h3>
+        <form id="activity-form" class="inline-row">
+          <select id="activity-type">
+            <option value="call">Call</option>
+            <option value="email">Email</option>
+            <option value="note">Note</option>
+          </select>
+          <input id="activity-note" type="text" placeholder="Log call or email note..." required />
+          <button type="submit" class="btn btn-primary">Log</button>
+        </form>
+        <ul id="activity-list" class="timeline"></ul>
+      </div>
+    </div>
+  </aside>
+
+  <!-- New Deal Modal -->
+  <div id="new-deal-modal" class="modal hidden" aria-hidden="true">
+    <div class="modal-card">
+      <div class="drawer-head">
+        <h2>Add New Deal</h2>
+        <button id="btn-close-modal" class="btn-icon" aria-label="Close">&times;</button>
+      </div>
+      <form id="new-deal-form" class="modal-form">
+        <input name="name" placeholder="Contact Name *" required />
+        <input name="company" placeholder="Company *" required />
+        <input name="email" type="email" placeholder="Email" />
+        <input name="phone" placeholder="Phone" />
+        <select name="service_name" id="new-deal-service"></select>
+        <input name="deal_value" id="new-deal-value" type="number" min="0" step="1000" placeholder="Deal Value (INR) *" required />
+        <select name="source">
+          <option value="Website">Website</option>
+          <option value="Quote Portal">Quote Portal</option>
+          <option value="Referral">Referral</option>
+          <option value="LinkedIn">LinkedIn</option>
+          <option value="Cold Outreach">Cold Outreach</option>
+        </select>
+        <input name="follow_up_date" type="date" />
+        <button type="submit" class="btn btn-primary">Create Deal</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
