@@ -144,16 +144,34 @@ function renderFollowUps() {
 
 function renderSourceAnalytics() {
   const tbody = document.getElementById("source-tbody");
+  const rows = state.summary?.by_source || [];
   tbody.innerHTML = "";
-  for (const s of state.summary.by_source) {
+
+  if (!rows.length) {
     const tr = document.createElement("tr");
-    tr.innerHTML = `
-      <td>${s.source}</td>
-      <td>${s.total_deals}</td>
-      <td>${s.won_deals}</td>
-      <td>${s.conversion_rate}%</td>
-      <td>${fmtINR(s.won_revenue)}</td>
-    `;
+    const td = document.createElement("td");
+    td.colSpan = 5;
+    td.className = "muted";
+    td.textContent = "No source analytics yet. Add or import deals to view conversion rates.";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
+  for (const s of rows) {
+    const tr = document.createElement("tr");
+    const cells = [
+      s.source,
+      String(s.total_deals),
+      String(s.won_deals),
+      `${s.conversion_rate}%`,
+      fmtINR(s.won_revenue),
+    ];
+    for (const value of cells) {
+      const td = document.createElement("td");
+      td.textContent = value;
+      tr.appendChild(td);
+    }
     tbody.appendChild(tr);
   }
 }
