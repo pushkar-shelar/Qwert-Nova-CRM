@@ -14,7 +14,7 @@
     </div>
     <div class="topbar-actions">
       <button id="btn-new-deal" class="btn btn-primary">+ New Deal</button>
-      <label class="btn btn-secondary file-btn">
+      <label id="csv-upload-label" class="btn btn-secondary file-btn">
         Import CSV
         <input id="csv-upload" type="file" accept=".csv" hidden />
       </label>
@@ -52,7 +52,14 @@
     <section>
       <div class="section-head">
         <h2>Deal Pipeline</h2>
-        <span id="status-msg" class="status-msg"></span>
+        <span id="status-msg" class="status-msg" role="status" aria-live="polite"></span>
+      </div>
+      <div id="import-feedback" class="import-feedback hidden" aria-live="polite">
+        <div class="import-feedback-head">
+          <strong id="import-feedback-title">CSV Import Feedback</strong>
+          <button id="btn-close-import-feedback" type="button" class="btn-icon" aria-label="Dismiss import feedback">&times;</button>
+        </div>
+        <div id="import-feedback-body" class="import-feedback-body"></div>
       </div>
       <div id="kanban-board" class="kanban-board"></div>
     </section>

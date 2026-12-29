@@ -1,9 +1,13 @@
 """Automated tests for Qwerty Nova SMB CRM (including the Friday Demo flow)."""
 
+import csv
+import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +18,12 @@ from backend.logic import (
     compute_pipeline_summary,
     generate_ai_followup_draft,
     generate_followup_draft,
+    normalize_csv_header,
+    parse_csv_deal_value,
+    sanitize_csv_cell,
+    unescape_csv_formula_prefix,
+    validate_csv_iso_date,
+    validate_csv_stage,
 )
 
 
@@ -428,6 +438,572 @@ class TestSourceConversionAnalytics(unittest.TestCase):
                     self.assertEqual(by_source["Website"]["total_deals"], 1)
                     self.assertEqual(by_source["Website"]["won_deals"], 0)
                     self.assertEqual(by_source["Website"]["conversion_rate"], 0.0)
+
+
+class TestCsvImportExport(unittest.TestCase):
+    """Comprehensive tests for CSV header normalization, validation, deduplication, and round-trip export."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "DATABASE_URL": "",
+                "QN_SEED_DEMO": "0",
+                "CRM_DB_PATH": str(Path(self.tmp_dir.name) / "csv_test.sqlite3"),
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+
+        from backend.main import app
+
+        self.client_ctx = TestClient(app)
+        self.client = self.client_ctx.__enter__()
+
+    def tearDown(self) -> None:
+        self.client_ctx.__exit__(None, None, None)
+        self.env_patch.stop()
+        self.tmp_dir.cleanup()
+
+    def _upload_csv(self, content: str | bytes, filename: str = "leads.csv"):
+        data = content.encode("utf-8") if isinstance(content, str) else content
+        return self.client.post(
+            "/api/leads/import",
+            files={"file": (filename, data, "text/csv")},
+        )
+
+    def test_header_normalization_helpers(self) -> None:
+        self.assertEqual(normalize_csv_header("\ufeff  Name  "), "name")
+        self.assertEqual(normalize_csv_header("  Full   Name "), "name")
+        self.assertEqual(normalize_csv_header("Company-Name"), "company")
+        self.assertEqual(normalize_csv_header("  Deal   Value "), "deal_value")
+        self.assertEqual(normalize_csv_header("Amount"), "deal_value")
+        self.assertEqual(normalize_csv_header("value"), "deal_value")
+        self.assertEqual(normalize_csv_header("last-contact   date"), "last_contact_date")
+        self.assertEqual(normalize_csv_header("follow-up date"), "follow_up_date")
+        self.assertEqual(normalize_csv_header("Service"), "service_name")
+
+    def test_missing_required_headers_and_empty_file_return_400(self) -> None:
+        cases = [
+            ("", "empty"),
+            ("   \n\n", "empty"),
+            ("company,email,deal value\nDemo,d@d.example,1000\n", "name"),
+            ("name,email,deal value\nAlice,a@a.example,1000\n", "company"),
+            ("email,phone,amount\na@a.example,999,1000\n", "name, company"),
+        ]
+        for content, expected_substr in cases:
+            with self.subTest(expected=expected_substr):
+                res = self._upload_csv(content)
+                self.assertEqual(res.status_code, 400)
+                self.assertIn(expected_substr, res.json()["detail"].lower())
+
+    def test_header_aliases_whitespace_and_utf8_bom(self) -> None:
+        csv_text = (
+            "  Full   Name , Company-Name , Email Address , Amount , Pipeline-Stage , "
+            "  last-contact   date  , follow-up date , Service \n"
+            'Neha Verma,Apex Mfg,neha@apex.example,"₹1,20,000",Proposal Sent,2026-12-27,2026-12-30,AI chatbot\n'
+        )
+        res = self._upload_csv(csv_text.encode("utf-8-sig"))
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["imported"], 1)
+        self.assertEqual(body["skipped"], 0)
+        self.assertEqual(body["errors"], [])
+
+        deals = self.client.get("/api/deals").json()
+        self.assertEqual(len(deals), 1)
+        deal = deals[0]
+        self.assertEqual(deal["name"], "Neha Verma")
+        self.assertEqual(deal["company"], "Apex Mfg")
+        self.assertEqual(deal["deal_value"], 120000.0)
+        self.assertEqual(deal["stage"], "Proposal Sent")
+        self.assertEqual(deal["last_contact_date"], "2026-12-27")
+        self.assertEqual(deal["follow_up_date"], "2026-12-30")
+        self.assertEqual(deal["service_name"], "AI chatbot")
+
+    def test_duplicate_header_alias_warns_and_uses_first_non_empty(self) -> None:
+        csv_text = (
+            "name,company,amount,deal value\n"
+            'Aarav One,Beta Co,,95000\n'
+        )
+        res = self._upload_csv(csv_text)
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["imported"], 1)
+        self.assertTrue(any(w["field"] == "deal_value" for w in body["warnings"]))
+        deals = self.client.get("/api/deals").json()
+        self.assertEqual(deals[0]["deal_value"], 95000.0)
+
+    def test_valid_formatted_deal_values(self) -> None:
+        valid_cases = [
+            ("", 0.0),
+            ("0", 0.0),
+            ("120000", 120000.0),
+            ("120000.50", 120000.5),
+            ("₹1,20,000", 120000.0),
+            ("₹ 12,34,567.89", 1234567.89),
+            ("120,000", 120000.0),
+            ("1,234,567", 1234567.0),
+            ("INR 95,000", 95000.0),
+            ("Rs. 75,000", 75000.0),
+        ]
+        for raw, expected in valid_cases:
+            with self.subTest(raw=raw):
+                val, err = parse_csv_deal_value(raw)
+                self.assertIsNone(err)
+                self.assertAlmostEqual(val, expected)
+
+        csv_text = (
+            "name,company,value\n"
+            'Lead A,Comp A,"₹1,20,000"\n'
+            'Lead B,Comp B,"120,000"\n'
+            'Lead C,Comp C,"INR 1,35,000"\n'
+            "Lead D,Comp D,\n"
+        )
+        res = self._upload_csv(csv_text)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["imported"], 4)
+        self.assertEqual(res.json()["skipped"], 0)
+        values = {d["name"]: d["deal_value"] for d in self.client.get("/api/deals").json()}
+        self.assertEqual(
+            values,
+            {"Lead A": 120000.0, "Lead B": 120000.0, "Lead C": 135000.0, "Lead D": 0.0},
+        )
+
+    def test_negative_invalid_and_non_finite_deal_values_are_rejected(self) -> None:
+        bad_values = ["-5000", "-₹1,000", "₹-500", "abc", "NaN", "inf", "-inf", "Infinity", "1e309", "1,23", "₹"]
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                val, err = parse_csv_deal_value(bad)
+                self.assertIsNone(val)
+                self.assertIsNotNone(err)
+
+        csv_text = (
+            "name,company,deal value\n"
+            "Neg Lead,Neg Co,-5000\n"
+            'Bad Curr,Bad Co,"₹-1,000"\n'
+            "Text Lead,Text Co,abc\n"
+            "Nan Lead,Nan Co,NaN\n"
+            "Inf Lead,Inf Co,inf\n"
+            "Valid Lead,Valid Co,50000\n"
+        )
+        res = self._upload_csv(csv_text)
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["imported"], 1)
+        self.assertEqual(body["skipped"], 5)
+        self.assertEqual(len(body["errors"]), 5)
+        self.assertTrue(all(e["field"] == "deal_value" for e in body["errors"]))
+        deals = self.client.get("/api/deals").json()
+        self.assertEqual(len(deals), 1)
+        self.assertEqual(deals[0]["name"], "Valid Lead")
+
+    def test_stage_and_date_validation(self) -> None:
+        self.assertEqual(validate_csv_stage(""), ("New", None, None))
+        stage, warn, err = validate_csv_stage("proposal sent")
+        self.assertEqual(stage, "Proposal Sent")
+        self.assertIsNotNone(warn)
+        self.assertIsNone(err)
+        self.assertIsNotNone(validate_csv_stage("Won")[2])
+
+        self.assertIsNotNone(validate_csv_iso_date("29-12-2026", "last_contact_date")[1])
+        self.assertIsNotNone(validate_csv_iso_date("2026/12/29", "last_contact_date")[1])
+        self.assertIsNotNone(validate_csv_iso_date("20261229", "last_contact_date")[1])
+        self.assertIsNotNone(validate_csv_iso_date("2026-02-30", "follow_up_date")[1])
+
+        csv_text = (
+            "name,company,deal value,stage,last contact date,follow_up_date\n"
+            "Bad Stage,Co1,10000,Pending,2026-12-28,2026-12-30\n"
+            "Bad LCD,Co2,10000,New,28-12-2026,2026-12-30\n"
+            "Bad FUD,Co3,10000,New,2026-12-28,2026-02-30\n"
+            "Case Stage,Co4,20000,proposal sent,,\n"
+            "Closed Warn,Co5,30000,Closed-Won,2026-12-20,2026-12-30\n"
+        )
+        res = self._upload_csv(csv_text)
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["imported"], 2)
+        self.assertEqual(body["skipped"], 3)
+        self.assertEqual({e["field"] for e in body["errors"]}, {"stage", "last_contact_date", "follow_up_date"})
+        self.assertTrue(any(w["field"] == "stage" for w in body["warnings"]))
+        self.assertTrue(any(w["field"] == "follow_up_date" for w in body["warnings"]))
+
+    def test_duplicate_email_name_company_and_reimport(self) -> None:
+        initial_csv = (
+            "name,company,email,phone,source,deal value,stage,last contact date\n"
+            "Neha Verma,Apex Mfg,neha@apex.example,+91-98111-22001,Website,120000,New,2026-12-27\n"
+            "Dup Email,Other Co,NEHA@APEX.EXAMPLE,+91-98111-22009,Referral,50000,New,2026-12-27\n"
+            "neha  verma,apex mfg,,+91-98111-22010,LinkedIn,60000,New,2026-12-27\n"
+            "Siddharth Rao,BrightEdu Tech,sid@brightedu.example,+91-98111-22002,Referral,180000,Proposal Sent,2026-12-26\n"
+        )
+        first = self._upload_csv(initial_csv)
+        self.assertEqual(first.status_code, 200)
+        first_body = first.json()
+        self.assertEqual(first_body["imported"], 2)
+        self.assertEqual(first_body["skipped"], 2)
+        self.assertEqual(len(first_body["warnings"]), 2)
+        self.assertIn("email", first_body["warnings"][0]["message"].lower())
+        self.assertIn("duplicate", first_body["warnings"][1]["message"].lower())
+
+        # Re-importing the exact same CSV creates zero duplicates
+        second = self._upload_csv(initial_csv)
+        self.assertEqual(second.status_code, 200)
+        second_body = second.json()
+        self.assertEqual(second_body["imported"], 0)
+        self.assertEqual(second_body["skipped"], 4)
+        self.assertEqual(len(second_body["warnings"]), 4)
+        self.assertEqual(len(self.client.get("/api/deals").json()), 2)
+
+    def test_export_includes_new_columns_and_round_trips_losslessly(self) -> None:
+        seed_csv = (
+            "name,company,email,phone,source,deal value,stage,last contact date,service_name,follow_up_date\n"
+            "Arjun Menon,Coastal Spice Exports,arjun@coastal.example,+91-98111-22004,Quote Portal,250000,Proposal Sent,2026-12-23,Web application or custom portal,2026-12-28\n"
+            "Rajesh Gupta,MetroPack Industries,rajesh@metropack.example,+91-98111-22006,Website,105000,Closed-Won,2026-12-24,Workflow automation,\n"
+        )
+        imp1 = self._upload_csv(seed_csv)
+        self.assertEqual(imp1.status_code, 200)
+        self.assertEqual(imp1.json()["imported"], 2)
+
+        exp = self.client.get("/api/leads/export")
+        self.assertEqual(exp.status_code, 200)
+        rows = list(csv.reader(io.StringIO(exp.text)))
+        self.assertEqual(
+            rows[0],
+            [
+                "name",
+                "company",
+                "email",
+                "phone",
+                "source",
+                "deal value",
+                "stage",
+                "last contact date",
+                "service_name",
+                "follow_up_date",
+            ],
+        )
+        self.assertEqual(len(rows), 3)
+
+        # Re-importing into the same DB skips duplicates
+        reimp_same = self._upload_csv(exp.text)
+        self.assertEqual(reimp_same.status_code, 200)
+        self.assertEqual(reimp_same.json()["imported"], 0)
+        self.assertEqual(reimp_same.json()["skipped"], 2)
+
+        # Re-importing into a brand-new DB preserves service_name and follow_up_date
+        with tempfile.TemporaryDirectory() as fresh_dir:
+            with patch.dict(
+                os.environ,
+                {
+                    "DATABASE_URL": "",
+                    "QN_SEED_DEMO": "0",
+                    "CRM_DB_PATH": str(Path(fresh_dir) / "roundtrip.sqlite3"),
+                },
+                clear=False,
+            ):
+                from backend.main import app
+
+                with TestClient(app) as fresh_client:
+                    imp2 = fresh_client.post(
+                        "/api/leads/import",
+                        files={"file": ("export.csv", exp.text.encode("utf-8"), "text/csv")},
+                    )
+                    self.assertEqual(imp2.status_code, 200)
+                    self.assertEqual(imp2.json()["imported"], 2)
+                    deals = {d["name"]: d for d in fresh_client.get("/api/deals").json()}
+                    self.assertEqual(deals["Arjun Menon"]["service_name"], "Web application or custom portal")
+                    self.assertEqual(deals["Arjun Menon"]["follow_up_date"], "2026-12-28")
+                    self.assertEqual(deals["Arjun Menon"]["deal_value"], 250000.0)
+                    self.assertEqual(deals["Rajesh Gupta"]["service_name"], "Workflow automation")
+                    self.assertEqual(deals["Rajesh Gupta"]["follow_up_date"], "")
+                    self.assertEqual(deals["Rajesh Gupta"]["stage"], "Closed-Won")
+
+
+class TestCsvFormulaInjection(unittest.TestCase):
+    """Security tests for CSV formula injection protection (CWE-1236) and round-tripping."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp_dir.name) / "formula_test.sqlite3"
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "DATABASE_URL": "",
+                "QN_SEED_DEMO": "0",
+                "CRM_DB_PATH": str(self.db_path),
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+
+        from backend.main import app
+
+        self.client_ctx = TestClient(app)
+        self.client = self.client_ctx.__enter__()
+
+    def tearDown(self) -> None:
+        self.client_ctx.__exit__(None, None, None)
+        self.env_patch.stop()
+        self.tmp_dir.cleanup()
+
+    def test_sanitize_csv_cell_triggers_spaces_and_non_strings(self) -> None:
+        dangerous = [
+            "=1+1",
+            "+91-98111-22001",
+            "-100",
+            "@SUM(1,2)",
+            "\t=1+1",
+            "\r=1+1",
+            "\n=1+1",
+            "  =1+1",
+            "   +91-98111-22001",
+            " -50",
+            "  @SUM(1,2)",
+            "  \t=1+1",
+        ]
+        for value in dangerous:
+            with self.subTest(value=value):
+                self.assertEqual(sanitize_csv_cell(value), "'" + value)
+
+        safe = ["Neha Verma", "Apex Manufacturing", "a@b.example", "'O'Reilly", "a=b", "", "   "]
+        for value in safe:
+            with self.subTest(safe=value):
+                self.assertEqual(sanitize_csv_cell(value), value)
+
+        for non_str in (120000.0, 0, 42, None):
+            with self.subTest(non_str=non_str):
+                self.assertEqual(sanitize_csv_cell(non_str), non_str)
+
+    def test_unescape_csv_formula_prefix_preserves_normal_apostrophes(self) -> None:
+        self.assertEqual(unescape_csv_formula_prefix("'=1+1"), "=1+1")
+        self.assertEqual(unescape_csv_formula_prefix("'+91-98111-22001"), "+91-98111-22001")
+        self.assertEqual(unescape_csv_formula_prefix("'-100"), "-100")
+        self.assertEqual(unescape_csv_formula_prefix("'@SUM(1,2)"), "@SUM(1,2)")
+        self.assertEqual(unescape_csv_formula_prefix("'\t=1+1"), "\t=1+1")
+        self.assertEqual(unescape_csv_formula_prefix("'\r=1+1"), "\r=1+1")
+        self.assertEqual(unescape_csv_formula_prefix("'\n=1+1"), "\n=1+1")
+        self.assertEqual(unescape_csv_formula_prefix("'  =1+1"), "  =1+1")
+        self.assertEqual(unescape_csv_formula_prefix("'   +91-98111-22001"), "   +91-98111-22001")
+
+        # Ordinary apostrophes remain untouched
+        self.assertEqual(unescape_csv_formula_prefix("'O'Reilly"), "'O'Reilly")
+        self.assertEqual(unescape_csv_formula_prefix("'hello"), "'hello")
+        self.assertEqual(unescape_csv_formula_prefix("'"), "'")
+        self.assertEqual(unescape_csv_formula_prefix(""), "")
+        # Double apostrophe is not unescaped past the first char (second char is `'`, not a trigger)
+        self.assertEqual(unescape_csv_formula_prefix("''=1+1"), "''=1+1")
+
+    def test_export_sanitizes_all_nine_text_columns_and_keeps_deal_value_numeric(self) -> None:
+        create_res = self.client.post(
+            "/api/deals",
+            json={
+                "name": "=name",
+                "company": "+company",
+                "email": "-email@example.com",
+                "phone": "@phone",
+                "source": "\t=source",
+                "service_name": "\r=service",
+                "deal_value": 120000.5,
+                "stage": "New",
+                "last_contact_date": "\n=lcd",
+                "follow_up_date": "  =fud",
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        deal_id = create_res.json()["id"]
+
+        # Set raw stage and leading-whitespace triggers directly in DB to verify defense-in-depth on all 9 text columns
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE crm_deals SET source = ?, service_name = ?, stage = ?, last_contact_date = ?, follow_up_date = ? WHERE id = ?",
+                ("\t=source", "\r=service", "=stage", "\n=lcd", "  =fud", deal_id),
+            )
+
+        exp = self.client.get("/api/leads/export")
+        self.assertEqual(exp.status_code, 200)
+        self.assertIn("qwerty_nova_leads.csv", exp.headers.get("content-disposition", ""))
+
+        rows = list(csv.reader(io.StringIO(exp.text, newline="")))
+        self.assertEqual(
+            rows[0],
+            [
+                "name",
+                "company",
+                "email",
+                "phone",
+                "source",
+                "deal value",
+                "stage",
+                "last contact date",
+                "service_name",
+                "follow_up_date",
+            ],
+        )
+        self.assertEqual(
+            rows[1],
+            [
+                "'=name",
+                "'+company",
+                "'-email@example.com",
+                "'@phone",
+                "'\t=source",
+                "120000.5",
+                "'=stage",
+                "'\n=lcd",
+                "'\r=service",
+                "'  =fud",
+            ],
+        )
+
+        # Confirm DB retained original unmodified values
+        stored = self.client.get("/api/deals").json()[0]
+        self.assertEqual(stored["name"], "=name")
+        self.assertEqual(stored["company"], "+company")
+        self.assertEqual(stored["deal_value"], 120000.5)
+
+    def test_export_handles_commas_and_quotes_with_formula_triggers(self) -> None:
+        payload = '=SUM(1,2),"quoted"'
+        create_res = self.client.post(
+            "/api/deals",
+            json={
+                "name": "Quote Lead",
+                "company": payload,
+                "email": "quote@example.com",
+                "phone": "+91-98111-22099",
+                "deal_value": 0,
+                "stage": "New",
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+
+        exp = self.client.get("/api/leads/export")
+        self.assertEqual(exp.status_code, 200)
+        self.assertIn('"\'=SUM(1,2),""quoted"""', exp.text)
+
+        rows = list(csv.reader(io.StringIO(exp.text, newline="")))
+        self.assertEqual(rows[1][1], "'" + payload)
+        self.assertEqual(rows[1][5], "0.0")
+
+        with tempfile.TemporaryDirectory() as fresh_dir:
+            with patch.dict(
+                os.environ,
+                {
+                    "DATABASE_URL": "",
+                    "QN_SEED_DEMO": "0",
+                    "CRM_DB_PATH": str(Path(fresh_dir) / "quote_rt.sqlite3"),
+                },
+                clear=False,
+            ):
+                from backend.main import app
+
+                with TestClient(app) as fresh_client:
+                    imp = fresh_client.post(
+                        "/api/leads/import",
+                        files={"file": ("export.csv", exp.text.encode("utf-8"), "text/csv")},
+                    )
+                    self.assertEqual(imp.status_code, 200)
+                    self.assertEqual(imp.json()["imported"], 1)
+                    stored = fresh_client.get("/api/deals").json()[0]
+                    self.assertEqual(stored["company"], payload)
+                    self.assertEqual(stored["phone"], "+91-98111-22099")
+
+    def test_indian_phone_roundtrip_and_repeated_export_import_cycles(self) -> None:
+        deals_to_seed = [
+            {
+                "name": "Neha Verma",
+                "company": "Apex Manufacturing",
+                "email": "neha@apexmfg.example",
+                "phone": "+91-98111-22001",
+                "source": "Website",
+                "service_name": "AI chatbot",
+                "deal_value": 120000,
+                "stage": "New",
+                "last_contact_date": "2026-12-27",
+                "follow_up_date": "2026-12-31",
+            },
+            {
+                "name": "'O'Reilly",
+                "company": "Placeholder Co",
+                "email": "formula@example.com",
+                "phone": "+91-98111-22002",
+                "source": "Referral",
+                "service_name": "Voice AI agent",
+                "deal_value": 180000,
+                "stage": "Proposal Sent",
+                "last_contact_date": "2026-12-26",
+                "follow_up_date": "2026-12-29",
+            },
+        ]
+        created_ids = []
+        for deal in deals_to_seed:
+            res = self.client.post("/api/deals", json=deal)
+            self.assertEqual(res.status_code, 201)
+            created_ids.append(res.json()["id"])
+
+        # Preserve leading spaces and tab directly in DB (POST /api/deals strips those fields)
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE crm_deals SET company = ?, service_name = ? WHERE id = ?",
+                ("  @Formula Co", "\t=Voice AI agent", created_ids[1]),
+            )
+
+        # Cycle 1 export: triggers and +91 phones are sanitized with a single apostrophe
+        exp1 = self.client.get("/api/leads/export")
+        self.assertEqual(exp1.status_code, 200)
+        rows1 = list(csv.reader(io.StringIO(exp1.text, newline="")))
+        self.assertEqual(rows1[1][3], "'+91-98111-22001")
+        self.assertEqual(rows1[1][5], "120000.0")
+        self.assertEqual(rows1[2][0], "'O'Reilly")
+        self.assertEqual(rows1[2][1], "'  @Formula Co")
+        self.assertEqual(rows1[2][3], "'+91-98111-22002")
+        self.assertEqual(rows1[2][8], "'\t=Voice AI agent")
+
+        # Cycle 2: import into fresh DB and re-export -> identical CSV, no duplicate apostrophes
+        with tempfile.TemporaryDirectory() as db2_dir:
+            with patch.dict(
+                os.environ,
+                {
+                    "DATABASE_URL": "",
+                    "QN_SEED_DEMO": "0",
+                    "CRM_DB_PATH": str(Path(db2_dir) / "cycle2.sqlite3"),
+                },
+                clear=False,
+            ):
+                from backend.main import app
+
+                with TestClient(app) as client2:
+                    imp2 = client2.post(
+                        "/api/leads/import",
+                        files={"file": ("cycle1.csv", exp1.text.encode("utf-8"), "text/csv")},
+                    )
+                    self.assertEqual(imp2.status_code, 200)
+                    self.assertEqual(imp2.json()["imported"], 2)
+
+                    by_email = {d["email"]: d for d in client2.get("/api/deals").json()}
+                    self.assertEqual(by_email["neha@apexmfg.example"]["phone"], "+91-98111-22001")
+                    self.assertEqual(by_email["neha@apexmfg.example"]["service_name"], "AI chatbot")
+                    self.assertEqual(by_email["neha@apexmfg.example"]["follow_up_date"], "2026-12-31")
+                    self.assertEqual(by_email["formula@example.com"]["name"], "'O'Reilly")
+                    self.assertEqual(by_email["formula@example.com"]["company"], "  @Formula Co")
+                    self.assertEqual(by_email["formula@example.com"]["phone"], "+91-98111-22002")
+                    self.assertEqual(by_email["formula@example.com"]["service_name"], "\t=Voice AI agent")
+
+                    exp2 = client2.get("/api/leads/export")
+                    self.assertEqual(exp2.status_code, 200)
+                    self.assertEqual(exp2.text, exp1.text)
+                    self.assertNotIn("''+", exp2.text)
+                    self.assertNotIn("'' ", exp2.text)
+                    self.assertNotIn("''\t", exp2.text)
+
+                    # Re-importing into the same DB still detects duplicates cleanly
+                    reimp = client2.post(
+                        "/api/leads/import",
+                        files={"file": ("cycle2.csv", exp2.text.encode("utf-8"), "text/csv")},
+                    )
+                    self.assertEqual(reimp.status_code, 200)
+                    self.assertEqual(reimp.json()["imported"], 0)
+                    self.assertEqual(reimp.json()["skipped"], 2)
 
 
 if __name__ == "__main__":

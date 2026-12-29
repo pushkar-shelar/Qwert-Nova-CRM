@@ -70,6 +70,7 @@ body {
 .btn-primary:hover { background: var(--primary-hover); }
 .btn-secondary { background: #fff; color: var(--text); border-color: var(--border); }
 .btn-icon { background: none; border: none; font-size: 24px; cursor: pointer; color: var(--muted); }
+.file-btn.is-disabled { opacity: 0.6; cursor: not-allowed; pointer-events: none; }
 
 .kpi-grid {
   display: grid;
@@ -101,6 +102,63 @@ body {
 }
 
 .status-msg { font-size: 13px; color: var(--won); font-weight: 600; }
+.status-msg.is-info { color: var(--primary); }
+.status-msg.is-warning { color: #b45309; }
+.status-msg.is-error { color: var(--danger); }
+
+.import-feedback {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  font-size: 13px;
+}
+
+.import-feedback.hidden { display: none; }
+.import-feedback.has-errors { border-left: 4px solid var(--danger); }
+.import-feedback.has-warnings { border-left: 4px solid #d97706; }
+
+.import-feedback-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.import-feedback-body {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.feedback-group-title {
+  font-size: 12px;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.feedback-group-title.is-error { color: var(--danger); }
+.feedback-group-title.is-warning { color: #b45309; }
+
+.feedback-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.feedback-more {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  font-style: italic;
+}
 
 .kanban-board {
   display: grid;
@@ -204,6 +262,7 @@ body {
   cursor: pointer;
 }
 .overdue { color: var(--danger); font-weight: 700; font-size: 12px; }
+.due-today { color: #b45309; font-weight: 700; font-size: 12px; }
 
 .data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .data-table th, .data-table td {

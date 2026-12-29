@@ -2,37 +2,176 @@ const state = {
   stages: [],
   services: [],
   deals: [],
+  followUps: [],
   summary: null,
   activeDealId: null,
 };
 
+const MAX_FEEDBACK_ITEMS = 20;
+let statusTimer = null;
+
 const fmtINR = (n) => `₹${Number(n || 0).toLocaleString("en-IN")}`;
 
-function setStatus(msg) {
+function setStatus(msg, tone = "success", { persist = false } = {}) {
   const el = document.getElementById("status-msg");
+  if (statusTimer) {
+    clearTimeout(statusTimer);
+    statusTimer = null;
+  }
+  el.classList.remove("is-info", "is-warning", "is-error");
+  if (tone === "info" || tone === "warning" || tone === "error") {
+    el.classList.add(`is-${tone}`);
+  }
   el.textContent = msg;
-  if (msg) setTimeout(() => { if (el.textContent === msg) el.textContent = ""; }, 3500);
+  const shouldAutoClear = Boolean(msg) && !persist && tone === "success";
+  if (shouldAutoClear) {
+    statusTimer = setTimeout(() => {
+      if (el.textContent === msg) el.textContent = "";
+      statusTimer = null;
+    }, 3500);
+  }
+}
+
+function formatApiErrorDetail(detail, status) {
+  if (typeof detail === "string" && detail.trim()) {
+    return detail.trim();
+  }
+  if (Array.isArray(detail) && detail.length) {
+    return detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const loc = Array.isArray(item.loc)
+            ? item.loc.filter((part) => part !== "body").join(".")
+            : "";
+          const msg =
+            typeof item.msg === "string"
+              ? item.msg
+              : typeof item.message === "string"
+                ? item.message
+                : JSON.stringify(item);
+          return loc ? `${loc}: ${msg}` : msg;
+        }
+        return String(item);
+      })
+      .join("; ");
+  }
+  if (detail && typeof detail === "object") {
+    if (typeof detail.message === "string" && detail.message.trim()) {
+      return detail.message.trim();
+    }
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return `Request failed (${status})`;
+    }
+  }
+  return `Request failed (${status})`;
 }
 
 async function api(path, options = {}) {
   const res = await fetch(path, options);
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `Request failed (${res.status})`);
+    const err = await res.json().catch(() => null);
+    throw new Error(formatApiErrorDetail(err?.detail, res.status));
   }
   return res.json();
 }
 
+function formatImportFeedbackItem(item) {
+  if (typeof item === "string") return item;
+  if (item && typeof item === "object") {
+    const parts = [];
+    if (item.row !== undefined && item.row !== null && item.row !== "") {
+      parts.push(`Row ${item.row}`);
+    }
+    if (item.field) {
+      parts.push(`(${item.field})`);
+    }
+    const prefix = parts.length ? `${parts.join(" ")}: ` : "";
+    const message =
+      typeof item.message === "string" && item.message.trim()
+        ? item.message.trim()
+        : JSON.stringify(item);
+    return `${prefix}${message}`;
+  }
+  return String(item);
+}
+
+function clearImportFeedback() {
+  const box = document.getElementById("import-feedback");
+  const body = document.getElementById("import-feedback-body");
+  box.classList.add("hidden");
+  box.classList.remove("has-errors", "has-warnings");
+  body.replaceChildren();
+}
+
+function renderImportFeedback(imported, skipped, errors, warnings) {
+  const box = document.getElementById("import-feedback");
+  const title = document.getElementById("import-feedback-title");
+  const body = document.getElementById("import-feedback-body");
+
+  body.replaceChildren();
+  box.classList.remove("has-errors", "has-warnings");
+
+  if (!errors.length && !warnings.length) {
+    box.classList.add("hidden");
+    return;
+  }
+
+  title.textContent = `CSV Import Feedback — ${imported} imported, ${skipped} skipped`;
+  if (errors.length) {
+    box.classList.add("has-errors");
+  } else {
+    box.classList.add("has-warnings");
+  }
+
+  const appendGroup = (label, items, toneClass, noun) => {
+    if (!items.length) return;
+    const section = document.createElement("div");
+
+    const heading = document.createElement("div");
+    heading.className = `feedback-group-title ${toneClass}`;
+    heading.textContent = `${label} (${items.length})`;
+    section.appendChild(heading);
+
+    const list = document.createElement("ul");
+    list.className = "feedback-list";
+    for (const item of items.slice(0, MAX_FEEDBACK_ITEMS)) {
+      const li = document.createElement("li");
+      li.textContent = formatImportFeedbackItem(item);
+      list.appendChild(li);
+    }
+    section.appendChild(list);
+
+    const remaining = items.length - MAX_FEEDBACK_ITEMS;
+    if (remaining > 0) {
+      const more = document.createElement("div");
+      more.className = "feedback-more";
+      more.textContent = `...and ${remaining} more ${noun}${remaining === 1 ? "" : "s"}.`;
+      section.appendChild(more);
+    }
+
+    body.appendChild(section);
+  };
+
+  appendGroup("Errors", errors, "is-error", "error");
+  appendGroup("Warnings", warnings, "is-warning", "warning");
+  box.classList.remove("hidden");
+}
+
 async function loadAll() {
-  const [meta, deals, summary] = await Promise.all([
+  const [meta, deals, summary, followUps] = await Promise.all([
     api("/api/meta"),
     api("/api/deals"),
     api("/api/pipeline/summary"),
+    api("/api/follow-ups"),
   ]);
   state.stages = meta.stages;
   state.services = meta.services;
   state.deals = deals;
   state.summary = summary;
+  state.followUps = Array.isArray(followUps) ? followUps : [];
   renderAll();
 }
 
@@ -54,7 +193,7 @@ function renderKPIs() {
 
 function renderBoard() {
   const board = document.getElementById("kanban-board");
-  board.innerHTML = "";
+  board.replaceChildren();
 
   const stageStats = Object.fromEntries(
     state.summary.by_stage.map((item) => [item.stage, item])
@@ -67,10 +206,16 @@ function renderBoard() {
     const info = stageStats[stage] || { probability: 0, count: 0, weighted_value: 0 };
     const header = document.createElement("div");
     header.className = "col-header";
-    header.innerHTML = `
-      <span>${stage} (${Math.round(info.probability * 100)}%)</span>
-      <span class="col-meta">${info.count} · ${fmtINR(info.weighted_value)}</span>
-    `;
+
+    const stageLabel = document.createElement("span");
+    stageLabel.textContent = `${stage} (${Math.round(info.probability * 100)}%)`;
+
+    const metaLabel = document.createElement("span");
+    metaLabel.className = "col-meta";
+    metaLabel.textContent = `${info.count} · ${fmtINR(info.weighted_value)}`;
+
+    header.appendChild(stageLabel);
+    header.appendChild(metaLabel);
     col.appendChild(header);
 
     const stageDeals = state.deals.filter((d) => d.stage === stage);
@@ -79,14 +224,30 @@ function renderBoard() {
       card.className = "deal-card";
       const scoreClass = deal.lead_score >= 70 ? "score-pill score-hot" : "score-pill";
 
-      card.innerHTML = `
-        <div class="deal-company">${deal.company}</div>
-        <div class="deal-contact">${deal.name} · ${deal.service_name}</div>
-        <div class="deal-footer">
-          <strong>${fmtINR(deal.deal_value)}</strong>
-          <span class="${scoreClass}">Score ${deal.lead_score}</span>
-        </div>
-      `;
+      const companyEl = document.createElement("div");
+      companyEl.className = "deal-company";
+      companyEl.textContent = deal.company;
+
+      const contactEl = document.createElement("div");
+      contactEl.className = "deal-contact";
+      contactEl.textContent = `${deal.name} · ${deal.service_name}`;
+
+      const footerEl = document.createElement("div");
+      footerEl.className = "deal-footer";
+
+      const valueEl = document.createElement("strong");
+      valueEl.textContent = fmtINR(deal.deal_value);
+
+      const scoreEl = document.createElement("span");
+      scoreEl.className = scoreClass;
+      scoreEl.textContent = `Score ${deal.lead_score}`;
+
+      footerEl.appendChild(valueEl);
+      footerEl.appendChild(scoreEl);
+
+      card.appendChild(companyEl);
+      card.appendChild(contactEl);
+      card.appendChild(footerEl);
 
       const select = document.createElement("select");
       select.className = "stage-select";
@@ -113,31 +274,53 @@ function renderBoard() {
 
 function renderFollowUps() {
   const list = document.getElementById("followups-list");
-  const today = new Date().toISOString().slice(0, 10);
-  const due = state.deals
-    .filter((d) => d.follow_up_date && !["Closed-Won", "Closed-Lost"].includes(d.stage))
-    .sort((a, b) => a.follow_up_date.localeCompare(b.follow_up_date));
+  list.replaceChildren();
 
+  const due = state.followUps;
   if (!due.length) {
-    list.innerHTML = `<p class="muted">No scheduled follow-ups.</p>`;
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No scheduled follow-ups.";
+    list.appendChild(empty);
     return;
   }
 
-  list.innerHTML = "";
+  const dealValuesById = new Map(state.deals.map((d) => [d.id, d.deal_value]));
+
   for (const d of due.slice(0, 6)) {
-    const isOverdue = d.follow_up_date < today;
     const item = document.createElement("div");
     item.className = "followup-item";
-    item.innerHTML = `
-      <div>
-        <strong>${d.company}</strong> (${d.name})
-        <div class="muted">${d.stage} · ${fmtINR(d.deal_value)}</div>
-      </div>
-      <span class="${isOverdue ? "overdue" : "muted"}">
-        ${isOverdue ? "Overdue: " : "Due: "}${d.follow_up_date}
-      </span>
-    `;
-    item.addEventListener("click", () => openDrawer(d.id));
+
+    const infoWrap = document.createElement("div");
+    const companyEl = document.createElement("strong");
+    companyEl.textContent = d.company;
+    infoWrap.appendChild(companyEl);
+    infoWrap.appendChild(document.createTextNode(` (${d.name})`));
+
+    const metaEl = document.createElement("div");
+    metaEl.className = "muted";
+    const dealValue = dealValuesById.get(d.deal_id);
+    metaEl.textContent = dealValue !== undefined
+      ? `${d.stage} · ${fmtINR(dealValue)}`
+      : d.stage;
+    infoWrap.appendChild(metaEl);
+
+    const statusEl = document.createElement("span");
+    if (d.status === "overdue") {
+      statusEl.className = "overdue";
+      const overdueSuffix = d.days_overdue > 0 ? ` (${d.days_overdue}d)` : "";
+      statusEl.textContent = `Overdue${overdueSuffix}: ${d.follow_up_date}`;
+    } else if (d.status === "due_today") {
+      statusEl.className = "due-today";
+      statusEl.textContent = `Due today: ${d.follow_up_date}`;
+    } else {
+      statusEl.className = "muted";
+      statusEl.textContent = `Due: ${d.follow_up_date}`;
+    }
+
+    item.appendChild(infoWrap);
+    item.appendChild(statusEl);
+    item.addEventListener("click", () => openDrawer(d.deal_id));
     list.appendChild(item);
   }
 }
@@ -237,10 +420,19 @@ function openDrawer(dealId) {
   document.getElementById("draft-body").value = "";
 
   const timeline = document.getElementById("activity-list");
-  timeline.innerHTML = "";
+  timeline.replaceChildren();
   for (const act of deal.activities) {
     const li = document.createElement("li");
-    li.innerHTML = `<strong>[${act.activity_type.toUpperCase()}]</strong> ${act.note}<small>${act.created_at}</small>`;
+
+    const typeEl = document.createElement("strong");
+    typeEl.textContent = `[${String(act.activity_type || "note").toUpperCase()}]`;
+    li.appendChild(typeEl);
+    li.appendChild(document.createTextNode(` ${act.note || ""}`));
+
+    const timeEl = document.createElement("small");
+    timeEl.textContent = act.created_at || "";
+    li.appendChild(timeEl);
+
     timeline.appendChild(li);
   }
 
@@ -303,15 +495,79 @@ document.getElementById("activity-form").addEventListener("submit", async (e) =>
   openDrawer(state.activeDealId);
 });
 
+document.getElementById("btn-close-import-feedback").addEventListener("click", clearImportFeedback);
+
+let isImportingCsv = false;
+
 document.getElementById("csv-upload").addEventListener("change", async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  const form = new FormData();
-  form.append("file", file);
-  const res = await api("/api/leads/import", { method: "POST", body: form });
-  e.target.value = "";
-  setStatus(`Imported ${res.imported} leads (${res.skipped} skipped)`);
-  await loadAll();
+  const input = e.target;
+  const label = document.getElementById("csv-upload-label");
+  const file = input.files?.[0];
+  if (!file || isImportingCsv) return;
+
+  if (file.size === 0) {
+    input.value = "";
+    clearImportFeedback();
+    setStatus("Import failed: Selected CSV file is empty.", "error", { persist: true });
+    return;
+  }
+
+  isImportingCsv = true;
+  input.disabled = true;
+  label.classList.add("is-disabled");
+  label.setAttribute("aria-disabled", "true");
+  clearImportFeedback();
+  setStatus("Importing CSV...", "info", { persist: true });
+
+  let importSucceeded = false;
+  let summaryMsg = "";
+  let summaryTone = "success";
+
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await api("/api/leads/import", { method: "POST", body: form });
+
+    const imported = Number(res?.imported ?? 0);
+    const skipped = Number(res?.skipped ?? 0);
+    const errors = Array.isArray(res?.errors) ? res.errors : [];
+    const warnings = Array.isArray(res?.warnings) ? res.warnings : [];
+
+    const parts = [`Imported ${imported} leads (${skipped} skipped)`];
+    if (errors.length) parts.push(`${errors.length} error${errors.length === 1 ? "" : "s"}`);
+    if (warnings.length) parts.push(`${warnings.length} warning${warnings.length === 1 ? "" : "s"}`);
+    summaryMsg = parts.join(" · ");
+
+    if (errors.length) {
+      summaryTone = imported > 0 ? "warning" : "error";
+    } else if (warnings.length) {
+      summaryTone = "warning";
+    } else {
+      summaryTone = "success";
+    }
+
+    importSucceeded = true;
+    renderImportFeedback(imported, skipped, errors, warnings);
+    setStatus(summaryMsg, summaryTone, { persist: summaryTone !== "success" });
+  } catch (err) {
+    const message = err?.message || "Unexpected error while importing CSV.";
+    setStatus(`Import failed: ${message}`, "error", { persist: true });
+  } finally {
+    input.value = "";
+    input.disabled = false;
+    label.classList.remove("is-disabled");
+    label.removeAttribute("aria-disabled");
+    isImportingCsv = false;
+  }
+
+  if (importSucceeded) {
+    try {
+      await loadAll();
+    } catch (refreshErr) {
+      const refreshMessage = refreshErr?.message || "Could not refresh pipeline.";
+      setStatus(`${summaryMsg} — Refresh failed: ${refreshMessage}`, "error", { persist: true });
+    }
+  }
 });
 
 const modal = document.getElementById("new-deal-modal");
@@ -339,4 +595,7 @@ document.getElementById("btn-sync-1a").addEventListener("click", async () => {
   await loadAll();
 });
 
-loadAll().catch((err) => alert(err.message));
+loadAll().catch((err) => {
+  const message = err?.message || "Failed to load CRM data.";
+  setStatus(`Load failed: ${message}`, "error", { persist: true });
+});
