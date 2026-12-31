@@ -34,12 +34,21 @@ class TestCrmApi(unittest.TestCase):
         self.tmp_dir.cleanup()
 
     def test_seed_and_summary(self) -> None:
+        self.client.post(
+            "/api/deals",
+            json={
+                "name": "Test Contact",
+                "company": "Test Co",
+                "deal_value": 100000,
+                "stage": "Proposal Sent",
+            },
+        )
         deals = self.client.get("/api/deals").json()
-        self.assertGreaterEqual(len(deals), 8)
+        self.assertEqual(len(deals), 1)
 
         summary = self.client.get("/api/pipeline/summary").json()
-        self.assertGreater(summary["weighted_pipeline_value"], 0)
-        self.assertGreater(summary["closed_won_revenue"], 0)
+        self.assertEqual(summary["weighted_pipeline_value"], 50000.0)
+        self.assertEqual(summary["closed_won_revenue"], 0.0)
 
     def test_friday_demo_flow_csv_to_closed_won(self) -> None:
         before = self.client.get("/api/pipeline/summary").json()
@@ -71,8 +80,16 @@ class TestCrmApi(unittest.TestCase):
         self.assertAlmostEqual(after["weighted_pipeline_value"], before["weighted_pipeline_value"])
 
     def test_activity_log_and_followup_draft(self) -> None:
-        deals = self.client.get("/api/deals").json()
-        target = deals[0]
+        created = self.client.post(
+            "/api/deals",
+            json={
+                "name": "Neha",
+                "company": "Acme Corp",
+                "deal_value": 80000,
+                "stage": "Contacted",
+            },
+        ).json()
+        target = created
 
         act = self.client.post(
             f"/api/deals/{target['id']}/activities",
