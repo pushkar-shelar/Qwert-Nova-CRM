@@ -69,7 +69,7 @@ def get_pg_conn(url: str):
     import psycopg
     from psycopg.rows import dict_row
 
-    with psycopg.connect(url, row_factory=dict_row) as conn:
+    with psycopg.connect(url, connect_timeout=10, row_factory=dict_row) as conn:
         yield conn
 
 
@@ -110,6 +110,8 @@ def init_db() -> None:
                 )
                 """
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_crm_deals_stage ON crm_deals(stage)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_crm_activities_deal_id ON crm_activities(deal_id, id DESC)")
             sync_1a_quotes_pg(conn)
         return
 
@@ -195,6 +197,7 @@ def sync_1a_quotes_pg(conn: Any) -> int:
         rows = conn.execute(
             """
             SELECT q.quote_number AS qid, q.status, q.created_at, q.updated_at,
+                   q.client_name, q.client_email, q.company_name,
                    q.estimated_min, q.estimated_max, q.payload
             FROM quote_requests q
             LEFT JOIN crm_deals d ON d.source_quote_id = q.quote_number
@@ -206,6 +209,7 @@ def sync_1a_quotes_pg(conn: Any) -> int:
         rows = conn.execute(
             """
             SELECT q.id AS qid, q.status, q.created_at, q.updated_at,
+                   NULL AS client_name, NULL AS client_email, NULL AS company_name,
                    NULL AS estimated_min, NULL AS estimated_max, q.payload
             FROM quotes q
             LEFT JOIN crm_deals d ON d.source_quote_id = q.id
@@ -241,9 +245,9 @@ def sync_1a_quotes_pg(conn: Any) -> int:
             (
                 lead_id,
                 qid,
-                contact.get("name") or "Quote Lead",
-                contact.get("company") or "Unknown Company",
-                contact.get("email") or "",
+                contact.get("name") or row.get("client_name") or "Quote Lead",
+                contact.get("company") or row.get("company_name") or "Unknown Company",
+                contact.get("email") or row.get("client_email") or "",
                 contact.get("phone") or "",
                 "Quote Portal",
                 payload.get("serviceName") or "Business website",
@@ -282,23 +286,40 @@ def next_lead_id(conn: Any, is_pg: bool) -> str:
 
 
 def enrich_deal(conn: Any, row: Any, is_pg: bool) -> dict[str, Any]:
-    deal = dict(row)
+    return enrich_deals_batch(conn, [row], is_pg)[0]
+
+
+def enrich_deals_batch(conn: Any, rows: list[Any], is_pg: bool) -> list[dict[str, Any]]:
+    """Attach activities and computed lead scores in a single batch query (avoids N+1)."""
+    if not rows:
+        return []
+
+    deals = [dict(r) for r in rows]
+    deal_ids = [d["id"] for d in deals]
+    activities_by_deal: dict[int, list[dict[str, Any]]] = {did: [] for did in deal_ids}
+
     p = _ph(is_pg)
-    activities = [
-        dict(a)
-        for a in conn.execute(
-            f"SELECT id, deal_id, activity_type, note, created_at FROM crm_activities WHERE deal_id = {p} ORDER BY id DESC",
-            (deal["id"],),
-        ).fetchall()
-    ]
-    score = compute_lead_score(
-        deal_value=float(deal["deal_value"]),
-        last_contact_date=deal["last_contact_date"],
-        activity_count=len(activities),
-        stage=deal["stage"],
-    )
-    deal["lead_score"] = score["total"]
-    deal["score_breakdown"] = score
-    deal["activities"] = activities
-    deal["latest_note"] = activities[0]["note"] if activities else ""
-    return deal
+    placeholders = ", ".join(p for _ in deal_ids)
+    act_rows = conn.execute(
+        f"SELECT id, deal_id, activity_type, note, created_at FROM crm_activities "
+        f"WHERE deal_id IN ({placeholders}) ORDER BY id DESC",
+        deal_ids,
+    ).fetchall()
+    for a in act_rows:
+        ad = dict(a)
+        activities_by_deal.setdefault(ad["deal_id"], []).append(ad)
+
+    for deal in deals:
+        activities = activities_by_deal.get(deal["id"], [])
+        score = compute_lead_score(
+            deal_value=float(deal["deal_value"]),
+            last_contact_date=deal["last_contact_date"],
+            activity_count=len(activities),
+            stage=deal["stage"],
+        )
+        deal["lead_score"] = score["total"]
+        deal["score_breakdown"] = score
+        deal["activities"] = activities
+        deal["latest_note"] = activities[0]["note"] if activities else ""
+
+    return deals

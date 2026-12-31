@@ -128,6 +128,9 @@ function showToast(message, type = "info") {
 
 async function api(path, options = {}) {
   const res = await fetch(path, options);
+  if (res.status === 401 && !path.startsWith("/api/admin/")) {
+    showAuthGate("Admin sign-in required.");
+  }
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
     try {
@@ -1748,9 +1751,124 @@ function wireEvents() {
     else if (!document.getElementById("deal-drawer").classList.contains("hidden")) closeDrawer();
     else if (!notifPop.classList.contains("hidden")) notifPop.classList.add("hidden");
   });
+
+  document.getElementById("auth-login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("auth-error");
+    errEl.classList.add("hidden");
+    const identifier = document.getElementById("auth-identifier").value.trim();
+    const password = document.getElementById("auth-password").value;
+    if (!identifier || !password) {
+      errEl.textContent = "Enter your admin username/email and password.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    try {
+      const sess = await api("/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ identifier, password }),
+      });
+      onAuthenticated(sess);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    }
+  });
+
+  document.getElementById("btn-logout").addEventListener("click", async () => {
+    await fetch("/api/admin/logout", { method: "POST" });
+    showAuthGate("");
+  });
 }
 
-hydrateStaticIcons();
-wireEvents();
-checkHealth();
-loadAll({ showLoader: true });
+function showAuthGate(message = "") {
+  document.getElementById("app-shell").classList.add("hidden");
+  const gate = document.getElementById("auth-gate");
+  const errEl = document.getElementById("auth-error");
+  gate.classList.remove("hidden");
+  if (message) {
+    errEl.textContent = message;
+    errEl.classList.remove("hidden");
+  } else {
+    errEl.classList.add("hidden");
+  }
+}
+
+function onAuthenticated(sess) {
+  document.getElementById("auth-gate").classList.add("hidden");
+  document.getElementById("app-shell").classList.remove("hidden");
+  document.getElementById("auth-password").value = "";
+  const name = sess.name || sess.username || sess.email || "Admin";
+  document.getElementById("admin-user-name").textContent = name;
+  document.getElementById("admin-user-role").textContent = sess.email || "Administrator";
+  const initials = name.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase() || "AD";
+  document.getElementById("admin-user-avatar").textContent = initials;
+  loadAll({ showLoader: true });
+}
+
+function initGoogleSignIn(clientId) {
+  if (!clientId) return;
+  const section = document.getElementById("google-auth-section");
+  const container = document.getElementById("google-signin-btn");
+  section.classList.remove("hidden");
+
+  const renderBtn = () => {
+    if (!window.google?.accounts?.id) return false;
+    window.google.accounts.id.initialize({
+      client_id: clientId,
+      callback: async (response) => {
+        const errEl = document.getElementById("auth-error");
+        errEl.classList.add("hidden");
+        try {
+          const sess = await api("/api/admin/google", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ credential: response.credential }),
+          });
+          onAuthenticated(sess);
+        } catch (err) {
+          errEl.textContent = err.message;
+          errEl.classList.remove("hidden");
+        }
+      },
+    });
+    container.innerHTML = "";
+    window.google.accounts.id.renderButton(container, {
+      theme: "filled_black",
+      size: "large",
+      width: 340,
+      text: "continue_with",
+    });
+    return true;
+  };
+
+  if (!renderBtn()) {
+    const timer = setInterval(() => {
+      if (renderBtn()) clearInterval(timer);
+    }, 250);
+    setTimeout(() => clearInterval(timer), 6000);
+  }
+}
+
+async function bootstrapApp() {
+  hydrateStaticIcons();
+  wireEvents();
+  checkHealth();
+  try {
+    const [sess, cfg] = await Promise.all([
+      api("/api/admin/session"),
+      api("/api/admin/config"),
+    ]);
+    initGoogleSignIn(cfg.googleClientId);
+    if (sess.authenticated) {
+      onAuthenticated(sess);
+    } else {
+      showAuthGate("");
+    }
+  } catch (err) {
+    showAuthGate(err.message);
+  }
+}
+
+bootstrapApp();

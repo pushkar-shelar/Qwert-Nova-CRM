@@ -7,10 +7,11 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
-  <div class="app-shell">
+  <div id="app-shell" class="app-shell hidden">
     <!-- Mobile Sidebar Backdrop -->
     <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
 
@@ -60,12 +61,13 @@
           <span id="storage-label">Connecting...</span>
         </div>
         <div class="user-card">
-          <span class="user-avatar">AA</span>
+          <span id="admin-user-avatar" class="user-avatar">AD</span>
           <div class="user-meta">
-            <div class="user-name">Aarav</div>
-            <div class="user-role">Sales Operation</div>
+            <div id="admin-user-name" class="user-name">Admin</div>
+            <div id="admin-user-role" class="user-role">Administrator</div>
           </div>
         </div>
+        <button id="btn-logout" class="btn-logout" type="button" title="Sign out">Sign out</button>
       </div>
     </aside>
 
@@ -726,6 +728,39 @@
   <!-- Toast Stack -->
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="/static/app.js"></script>
+  <!-- Admin-Only Login Gate (Project 1A style) -->
+  <div id="auth-gate" class="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="auth-card">
+      <div class="auth-brand-row">
+        <span class="brand-square">Q</span>
+        <div>
+          <div class="auth-eyebrow">QWERTY NOVA · ADMIN PORTAL</div>
+          <h2 id="auth-title">Sign in to Sales CRM</h2>
+        </div>
+      </div>
+      <p class="auth-sub">Restricted to authorized administrator accounts via Google or Admin ID &amp; Password.</p>
+
+      <div id="auth-error" class="form-error hidden" role="alert"></div>
+
+      <div id="google-auth-section" class="hidden">
+        <div id="google-signin-btn" class="google-btn-wrap"></div>
+        <div class="auth-divider"><span>or sign in with ID &amp; password</span></div>
+      </div>
+
+      <form id="auth-login-form" class="auth-form" novalidate>
+        <div class="form-field">
+          <label for="auth-identifier">Admin Username or Email</label>
+          <input id="auth-identifier" class="dark-input" type="text" autocomplete="username" placeholder="admin or admin@company.com" required />
+        </div>
+        <div class="form-field">
+          <label for="auth-password">Password</label>
+          <input id="auth-password" class="dark-input" type="password" autocomplete="current-password" placeholder="Enter admin password" required />
+        </div>
+        <button id="btn-auth-submit" type="submit" class="btn btn-primary auth-submit">Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

@@ -4,16 +4,29 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .db import database_url, db_session, enrich_deal, init_db, next_lead_id, now_iso, sync_1a_quotes_pg
+from .auth import (
+    AdminLoginRequest,
+    GoogleAuthRequest,
+    admin_required,
+    authenticate_admin_credentials,
+    authenticate_admin_google,
+    clear_admin_cookie,
+    google_client_id,
+    read_admin_session,
+    session_response,
+    set_admin_cookie,
+)
+from .db import database_url, db_session, enrich_deal, enrich_deals_batch, init_db, next_lead_id, now_iso, sync_1a_quotes_pg
 from .logic import (
     KAEVRON_SERVICES,
     STAGES,
@@ -76,6 +89,32 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Qwerty Nova SMB CRM (Project 2A)", version="1.0.0", lifespan=lifespan)
+logger = logging.getLogger("qwerty_nova_crm")
+MAX_CSV_BYTES = 5 * 1024 * 1024
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled error in CRM API: %s", type(exc).__name__)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+
+
+def _safe_csv_cell(value: object) -> str:
+    text = str(value if value is not None else "")
+    if text and text[0] in ("=", "+", "-", "@"):
+        return "'" + text
+    return text
 
 
 @app.get("/api/health")
@@ -83,12 +122,43 @@ def health() -> dict[str, str]:
     return {"status": "ok", "storage": "supabase-postgres" if database_url() else "sqlite"}
 
 
-@app.get("/api/meta")
+@app.get("/api/admin/config")
+def admin_config() -> dict[str, str]:
+    return {"googleClientId": google_client_id()}
+
+
+@app.get("/api/admin/session")
+def admin_session(request: Request) -> dict:
+    return session_response(read_admin_session(request))
+
+
+@app.post("/api/admin/login")
+def admin_login(payload: AdminLoginRequest, request: Request, response: Response) -> dict:
+    ident = payload.identifier or payload.username
+    user = authenticate_admin_credentials(ident, payload.password)
+    set_admin_cookie(response, request, **user)
+    return session_response({"role": "admin", **user})
+
+
+@app.post("/api/admin/google")
+def admin_google_login(payload: GoogleAuthRequest, request: Request, response: Response) -> dict:
+    user = authenticate_admin_google(payload.credential)
+    set_admin_cookie(response, request, **user)
+    return session_response({"role": "admin", **user})
+
+
+@app.post("/api/admin/logout")
+def admin_logout(request: Request, response: Response) -> dict:
+    clear_admin_cookie(response, request)
+    return session_response(None)
+
+
+@app.get("/api/meta", dependencies=[Depends(admin_required)])
 def get_meta() -> dict[str, object]:
     return {"stages": STAGES, "services": KAEVRON_SERVICES}
 
 
-@app.post("/api/sync-quotes")
+@app.post("/api/sync-quotes", dependencies=[Depends(admin_required)])
 def sync_quotes() -> dict[str, int]:
     with db_session() as (conn, is_pg):
         if not is_pg:
@@ -96,16 +166,16 @@ def sync_quotes() -> dict[str, int]:
         return {"synced": sync_1a_quotes_pg(conn)}
 
 
-@app.get("/api/deals")
+@app.get("/api/deals", dependencies=[Depends(admin_required)])
 def list_deals() -> list[dict]:
     with db_session() as (conn, is_pg):
         if is_pg:
             sync_1a_quotes_pg(conn)
         rows = conn.execute("SELECT * FROM crm_deals ORDER BY id DESC").fetchall()
-        return [enrich_deal(conn, r, is_pg) for r in rows]
+        return enrich_deals_batch(conn, rows, is_pg)
 
 
-@app.post("/api/deals", status_code=201)
+@app.post("/api/deals", status_code=201, dependencies=[Depends(admin_required)])
 def create_deal(payload: DealCreate) -> dict:
     ts = now_iso()
     last_contact = payload.last_contact_date or ts[:10]
@@ -145,7 +215,7 @@ def create_deal(payload: DealCreate) -> dict:
         return enrich_deal(conn, row, is_pg)
 
 
-@app.patch("/api/deals/{deal_id}")
+@app.patch("/api/deals/{deal_id}", dependencies=[Depends(admin_required)])
 def update_deal(deal_id: int, payload: DealUpdate) -> dict:
     with db_session() as (conn, is_pg):
         p = "%s" if is_pg else "?"
@@ -172,7 +242,7 @@ def update_deal(deal_id: int, payload: DealUpdate) -> dict:
         return enrich_deal(conn, updated, is_pg)
 
 
-@app.delete("/api/deals/{deal_id}")
+@app.delete("/api/deals/{deal_id}", dependencies=[Depends(admin_required)])
 def delete_deal(deal_id: int) -> dict[str, bool]:
     with db_session() as (conn, is_pg):
         p = "%s" if is_pg else "?"
@@ -182,7 +252,7 @@ def delete_deal(deal_id: int) -> dict[str, bool]:
         return {"deleted": True}
 
 
-@app.post("/api/deals/{deal_id}/activities", status_code=201)
+@app.post("/api/deals/{deal_id}/activities", status_code=201, dependencies=[Depends(admin_required)])
 def add_activity(deal_id: int, payload: ActivityCreate) -> dict:
     ts = now_iso()
     with db_session() as (conn, is_pg):
@@ -203,7 +273,7 @@ def add_activity(deal_id: int, payload: ActivityCreate) -> dict:
         return enrich_deal(conn, updated, is_pg)
 
 
-@app.post("/api/deals/{deal_id}/draft-followup")
+@app.post("/api/deals/{deal_id}/draft-followup", dependencies=[Depends(admin_required)])
 def draft_followup(deal_id: int, payload: DraftRequest) -> dict[str, str]:
     with db_session() as (conn, is_pg):
         p = "%s" if is_pg else "?"
@@ -213,7 +283,7 @@ def draft_followup(deal_id: int, payload: DraftRequest) -> dict[str, str]:
         return generate_ai_followup_draft(enrich_deal(conn, row, is_pg), payload.template_type)
 
 
-@app.get("/api/pipeline/summary")
+@app.get("/api/pipeline/summary", dependencies=[Depends(admin_required)])
 def pipeline_summary() -> dict:
     with db_session() as (conn, is_pg):
         if is_pg:
@@ -222,7 +292,7 @@ def pipeline_summary() -> dict:
         return compute_pipeline_summary([dict(r) for r in rows])
 
 
-@app.get("/api/follow-ups")
+@app.get("/api/follow-ups", dependencies=[Depends(admin_required)])
 def list_follow_ups() -> list[dict]:
     status_priority = {"overdue": 0, "due_today": 1, "upcoming": 2}
     items: list[dict] = []
@@ -263,11 +333,17 @@ def list_follow_ups() -> list[dict]:
     return items
 
 
-@app.post("/api/leads/import")
+@app.post("/api/leads/import", dependencies=[Depends(admin_required)])
 async def import_leads_csv(file: UploadFile = File(...)) -> dict[str, int]:
-    raw = await file.read()
+    raw = await file.read(MAX_CSV_BYTES + 1)
+    if len(raw) > MAX_CSV_BYTES:
+        raise HTTPException(status_code=413, detail="CSV file exceeds 5 MB limit")
+    if not raw.strip():
+        raise HTTPException(status_code=400, detail="Uploaded CSV file is empty")
     text = raw.decode("utf-8-sig", errors="replace")
     reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        raise HTTPException(status_code=400, detail="CSV header row is missing")
 
     imported = 0
     skipped = 0
@@ -327,7 +403,7 @@ async def import_leads_csv(file: UploadFile = File(...)) -> dict[str, int]:
     return {"imported": imported, "skipped": skipped}
 
 
-@app.get("/api/leads/export")
+@app.get("/api/leads/export", dependencies=[Depends(admin_required)])
 def export_leads_csv() -> Response:
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -337,14 +413,14 @@ def export_leads_csv() -> Response:
         rows = conn.execute("SELECT * FROM crm_deals ORDER BY id ASC").fetchall()
         for r in rows:
             writer.writerow([
-                r["name"],
-                r["company"],
-                r["email"],
-                r["phone"],
-                r["source"],
+                _safe_csv_cell(r["name"]),
+                _safe_csv_cell(r["company"]),
+                _safe_csv_cell(r["email"]),
+                _safe_csv_cell(r["phone"]),
+                _safe_csv_cell(r["source"]),
                 r["deal_value"],
-                r["stage"],
-                r["last_contact_date"],
+                _safe_csv_cell(r["stage"]),
+                _safe_csv_cell(r["last_contact_date"]),
             ])
 
     return Response(
