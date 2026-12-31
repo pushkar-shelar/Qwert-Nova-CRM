@@ -13,7 +13,7 @@ from typing import Any, Iterator
 from .logic import QUOTE_STATUS_TO_STAGE, compute_lead_score
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_DB_PATH = ROOT_DIR / "data" / "crm.sqlite3"
+DEFAULT_DB_PATH = Path("/tmp/crm.sqlite3") if os.getenv("VERCEL") else ROOT_DIR / "data" / "crm.sqlite3"
 
 
 def load_env() -> None:
