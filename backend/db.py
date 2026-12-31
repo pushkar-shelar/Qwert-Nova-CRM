@@ -6,14 +6,14 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 from .logic import QUOTE_STATUS_TO_STAGE, compute_lead_score
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_DB_PATH = ROOT_DIR / "data" / "crm.sqlite3"
+DEFAULT_DB_PATH = Path("/tmp/crm.sqlite3") if os.getenv("VERCEL") else ROOT_DIR / "data" / "crm.sqlite3"
 
 
 def load_env() -> None:
@@ -69,7 +69,7 @@ def get_pg_conn(url: str):
     import psycopg
     from psycopg.rows import dict_row
 
-    with psycopg.connect(url, row_factory=dict_row) as conn:
+    with psycopg.connect(url, connect_timeout=10, row_factory=dict_row) as conn:
         yield conn
 
 
@@ -110,10 +110,9 @@ def init_db() -> None:
                 )
                 """
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_crm_deals_stage ON crm_deals(stage)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_crm_activities_deal_id ON crm_activities(deal_id, id DESC)")
             sync_1a_quotes_pg(conn)
-            count = conn.execute("SELECT COUNT(*) AS cnt FROM crm_deals").fetchone()["cnt"]
-            if count == 0 and os.getenv("QN_SEED_DEMO", "1") == "1":
-                _seed_initial_deals(conn, is_pg=True)
         return
 
     with get_sqlite_conn() as conn:
@@ -147,55 +146,27 @@ def init_db() -> None:
             );
             """
         )
-        count = conn.execute("SELECT COUNT(*) FROM crm_deals").fetchone()[0]
-        if count == 0 and os.getenv("QN_SEED_DEMO", "1") == "1":
-            _seed_initial_deals(conn, is_pg=False)
 
 
 def _ph(is_pg: bool) -> str:
     return "%s" if is_pg else "?"
 
 
-def _seed_initial_deals(conn: Any, is_pg: bool) -> None:
-    today = date.today()
-    d = lambda offset: (today + timedelta(days=offset)).isoformat()
-    ts = now_iso()
-    p = _ph(is_pg)
-
-    seed_deals = [
-        ("LD-1001", "Aarav Mehta", "Verve Retail", "aarav@ververetail.example", "+91-98201-11001", "Quote Portal", "AI chatbot", 135000, "Proposal Sent", d(-1), d(2), "Sent WhatsApp + OpenAI chatbot scope"),
-        ("LD-1002", "Priya Nair", "Kinetix Logistics", "priya@kinetix.example", "+91-98201-11002", "LinkedIn", "Workflow automation", 105000, "Negotiation", d(0), d(1), "Reviewing n8n ERP sync milestones"),
-        ("LD-1003", "Rohan Kulkarni", "Aether Clinics", "rohan@aether.example", "+91-98201-11003", "Referral", "Business website", 75000, "Closed-Won", d(-3), "", "Signed 40/40/20 contract"),
-        ("LD-1004", "Sneha Iyer", "NovaFin Advisory", "sneha@novafin.example", "+91-98201-11004", "Website", "Web application or custom portal", 250000, "Contacted", d(-2), d(0), "Discovery call completed; due today"),
-        ("LD-1005", "Vikram Desai", "Bloom Studio", "vikram@bloom.example", "+91-98201-11005", "Cold Outreach", "UI/UX design and branding", 70000, "New", d(-6), d(-1), "Initial outreach sent; overdue follow-up"),
-        ("LD-1006", "Meera Joshi", "CloudCart India", "meera@cloudcart.example", "+91-98201-11006", "Quote Portal", "Voice AI agent", 180000, "Negotiation", d(-1), d(1), "Demoed order-status voice bot"),
-        ("LD-1007", "Karan Kapoor", "Zenith Foods", "karan@zenith.example", "+91-98201-11007", "Referral", "AI chatbot", 150000, "Closed-Won", d(-5), "", "Kickoff scheduled next Monday"),
-        ("LD-1008", "Ananya Rao", "PixelCraft Media", "ananya@pixelcraft.example", "+91-98201-11008", "Cold Outreach", "Business website", 65000, "Closed-Lost", d(-12), "", "Chose in-house freelancer due to budget"),
-    ]
-
-    for row in seed_deals:
-        lead_id, name, company, email, phone, source, service_name, deal_value, stage, last_contact, follow_up, note = row
-        sql = (
-            f"INSERT INTO crm_deals (lead_id, source_quote_id, name, company, email, phone, source, "
-            f"service_name, deal_value, stage, last_contact_date, follow_up_date, created_at, updated_at) "
-            f"VALUES ({p}, NULL, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})"
-        )
-        if is_pg:
-            deal_id = conn.execute(sql + " RETURNING id", (
-                lead_id, name, company, email, phone, source, service_name,
-                deal_value, stage, last_contact, follow_up, ts, ts,
-            )).fetchone()["id"]
-        else:
-            deal_id = conn.execute(sql, (
-                lead_id, name, company, email, phone, source, service_name,
-                deal_value, stage, last_contact, follow_up, ts, ts,
-            )).lastrowid
-
-        if note:
-            conn.execute(
-                f"INSERT INTO crm_activities (deal_id, activity_type, note, created_at) VALUES ({p}, {p}, {p}, {p})",
-                (deal_id, "note", note, ts),
-            )
+def _extract_quote_deal_value(row: dict[str, Any], payload: dict[str, Any]) -> float:
+    est = payload.get("estimate") or {}
+    if isinstance(est.get("amount"), (int, float)):
+        return float(est["amount"])
+    low = est.get("low") if isinstance(est.get("low"), (int, float)) else est.get("min")
+    high = est.get("high") if isinstance(est.get("high"), (int, float)) else est.get("max")
+    if isinstance(low, (int, float)) and isinstance(high, (int, float)):
+        return round((float(low) + float(high)) / 2.0, 2)
+    est_min = row.get("estimated_min")
+    est_max = row.get("estimated_max")
+    if isinstance(est_min, (int, float)) and isinstance(est_max, (int, float)):
+        return round((float(est_min) + float(est_max)) / 2.0, 2)
+    if isinstance(est_min, (int, float)):
+        return float(est_min)
+    return 0.0
 
 
 def sync_1a_quotes_pg(conn: Any) -> int:
@@ -208,9 +179,26 @@ def sync_1a_quotes_pg(conn: Any) -> int:
     ).fetchone()
 
     if has_quote_requests:
+        # Backfill deal_value for previously synced rows if they were imported as 0
+        zero_rows = conn.execute(
+            """
+            SELECT d.id AS deal_id, q.estimated_min, q.estimated_max, q.payload
+            FROM crm_deals d
+            JOIN quote_requests q ON q.quote_number = d.source_quote_id
+            WHERE d.deal_value = 0
+            """
+        ).fetchall()
+        for zr in zero_rows:
+            zp = zr["payload"] if isinstance(zr["payload"], dict) else json.loads(zr["payload"] or "{}")
+            val = _extract_quote_deal_value(zr, zp)
+            if val > 0:
+                conn.execute("UPDATE crm_deals SET deal_value = %s WHERE id = %s", (val, zr["deal_id"]))
+
         rows = conn.execute(
             """
-            SELECT q.quote_number AS qid, q.status, q.created_at, q.updated_at, q.payload
+            SELECT q.quote_number AS qid, q.status, q.created_at, q.updated_at,
+                   q.client_name, q.client_email, q.company_name,
+                   q.estimated_min, q.estimated_max, q.payload
             FROM quote_requests q
             LEFT JOIN crm_deals d ON d.source_quote_id = q.quote_number
             WHERE d.id IS NULL AND q.quote_number IS NOT NULL
@@ -220,7 +208,9 @@ def sync_1a_quotes_pg(conn: Any) -> int:
     elif has_quotes:
         rows = conn.execute(
             """
-            SELECT q.id AS qid, q.status, q.created_at, q.updated_at, q.payload
+            SELECT q.id AS qid, q.status, q.created_at, q.updated_at,
+                   NULL AS client_name, NULL AS client_email, NULL AS company_name,
+                   NULL AS estimated_min, NULL AS estimated_max, q.payload
             FROM quotes q
             LEFT JOIN crm_deals d ON d.source_quote_id = q.id
             WHERE d.id IS NULL
@@ -235,13 +225,7 @@ def sync_1a_quotes_pg(conn: Any) -> int:
         qid = int(row["qid"])
         payload = row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"] or "{}")
         contact = payload.get("contact") or {}
-        est = payload.get("estimate") or {}
-        if isinstance(est.get("amount"), (int, float)):
-            deal_value = float(est["amount"])
-        elif isinstance(est.get("min"), (int, float)) and isinstance(est.get("max"), (int, float)):
-            deal_value = round((float(est["min"]) + float(est["max"])) / 2.0, 2)
-        else:
-            deal_value = 0.0
+        deal_value = _extract_quote_deal_value(row, payload)
 
         max_id = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM crm_deals").fetchone()["m"]
         lead_id = f"LD-{1001 + max_id}"
@@ -261,9 +245,9 @@ def sync_1a_quotes_pg(conn: Any) -> int:
             (
                 lead_id,
                 qid,
-                contact.get("name") or "Quote Lead",
-                contact.get("company") or "Unknown Company",
-                contact.get("email") or "",
+                contact.get("name") or row.get("client_name") or "Quote Lead",
+                contact.get("company") or row.get("company_name") or "Unknown Company",
+                contact.get("email") or row.get("client_email") or "",
                 contact.get("phone") or "",
                 "Quote Portal",
                 payload.get("serviceName") or "Business website",
@@ -302,23 +286,40 @@ def next_lead_id(conn: Any, is_pg: bool) -> str:
 
 
 def enrich_deal(conn: Any, row: Any, is_pg: bool) -> dict[str, Any]:
-    deal = dict(row)
+    return enrich_deals_batch(conn, [row], is_pg)[0]
+
+
+def enrich_deals_batch(conn: Any, rows: list[Any], is_pg: bool) -> list[dict[str, Any]]:
+    """Attach activities and computed lead scores in a single batch query (avoids N+1)."""
+    if not rows:
+        return []
+
+    deals = [dict(r) for r in rows]
+    deal_ids = [d["id"] for d in deals]
+    activities_by_deal: dict[int, list[dict[str, Any]]] = {did: [] for did in deal_ids}
+
     p = _ph(is_pg)
-    activities = [
-        dict(a)
-        for a in conn.execute(
-            f"SELECT id, deal_id, activity_type, note, created_at FROM crm_activities WHERE deal_id = {p} ORDER BY id DESC",
-            (deal["id"],),
-        ).fetchall()
-    ]
-    score = compute_lead_score(
-        deal_value=float(deal["deal_value"]),
-        last_contact_date=deal["last_contact_date"],
-        activity_count=len(activities),
-        stage=deal["stage"],
-    )
-    deal["lead_score"] = score["total"]
-    deal["score_breakdown"] = score
-    deal["activities"] = activities
-    deal["latest_note"] = activities[0]["note"] if activities else ""
-    return deal
+    placeholders = ", ".join(p for _ in deal_ids)
+    act_rows = conn.execute(
+        f"SELECT id, deal_id, activity_type, note, created_at FROM crm_activities "
+        f"WHERE deal_id IN ({placeholders}) ORDER BY id DESC",
+        deal_ids,
+    ).fetchall()
+    for a in act_rows:
+        ad = dict(a)
+        activities_by_deal.setdefault(ad["deal_id"], []).append(ad)
+
+    for deal in deals:
+        activities = activities_by_deal.get(deal["id"], [])
+        score = compute_lead_score(
+            deal_value=float(deal["deal_value"]),
+            last_contact_date=deal["last_contact_date"],
+            activity_count=len(activities),
+            stage=deal["stage"],
+        )
+        deal["lead_score"] = score["total"]
+        deal["score_breakdown"] = score
+        deal["activities"] = activities
+        deal["latest_note"] = activities[0]["note"] if activities else ""
+
+    return deals

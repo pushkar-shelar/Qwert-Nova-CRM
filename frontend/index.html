@@ -1,182 +1,766 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Qwerty Nova — SMB Sales CRM (Project 2A)</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <title>Qwerty Nova CRM — Sales Overview &amp; Pipeline</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
-  <header class="topbar">
-    <div>
-      <span class="brand-badge">QWERTY NOVA · PROJECT 2A</span>
-      <h1>SMB Sales CRM &amp; Pipeline</h1>
-    </div>
-    <div class="topbar-actions">
-      <button id="btn-new-deal" class="btn btn-primary">+ New Deal</button>
-      <label id="csv-upload-label" class="btn btn-secondary file-btn">
-        Import CSV
-        <input id="csv-upload" type="file" accept=".csv" hidden />
-      </label>
-      <button id="btn-sync-1a" class="btn btn-secondary">Sync 1A Quotes</button>
-      <a href="/api/leads/export" class="btn btn-secondary">Export CSV</a>
-    </div>
-  </header>
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
 
-  <main class="container">
-    <!-- KPI Forecast Strip -->
-    <section class="kpi-grid" aria-label="Pipeline metrics">
-      <div class="kpi-card">
-        <span class="kpi-label">Weighted Pipeline</span>
-        <strong id="kpi-weighted" class="kpi-value">₹0</strong>
-        <span class="kpi-sub">Open deals × stage %</span>
-      </div>
-      <div class="kpi-card kpi-won">
-        <span class="kpi-label">Closed-Won Revenue</span>
-        <strong id="kpi-won" class="kpi-value">₹0</strong>
-        <span class="kpi-sub">Shown separately</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Open Pipeline (Raw)</span>
-        <strong id="kpi-open" class="kpi-value">₹0</strong>
-        <span class="kpi-sub">Unweighted open deals</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Total Deals</span>
-        <strong id="kpi-count" class="kpi-value">0</strong>
-        <span class="kpi-sub">Active + closed</span>
-      </div>
-    </section>
-
-    <!-- Visual Deal Pipeline (Kanban) -->
-    <section>
-      <div class="section-head">
-        <h2>Deal Pipeline</h2>
-        <span id="status-msg" class="status-msg" role="status" aria-live="polite"></span>
-      </div>
-      <div id="import-feedback" class="import-feedback hidden" aria-live="polite">
-        <div class="import-feedback-head">
-          <strong id="import-feedback-title">CSV Import Feedback</strong>
-          <button id="btn-close-import-feedback" type="button" class="btn-icon" aria-label="Dismiss import feedback">&times;</button>
+    <!-- Left Dark Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+      <div>
+        <div class="sidebar-brand">
+          <a href="#overview" class="brand-lockup" data-view="overview">
+            <span class="brand-square">Q</span>
+            <span class="brand-title">Qwerty<br/>Nova</span>
+            <span class="brand-badge">CRM</span>
+          </a>
+          <button id="btn-close-sidebar" class="icon-btn mobile-only" type="button" aria-label="Close navigation">
+            <span data-icon="x"></span>
+          </button>
         </div>
-        <div id="import-feedback-body" class="import-feedback-body"></div>
-      </div>
-      <div id="kanban-board" class="kanban-board"></div>
-    </section>
 
-    <!-- Bottom Analytics & Follow-Up Reminders -->
-    <section class="bottom-grid">
-      <div class="panel">
-        <h3>Due &amp; Overdue Follow-Ups</h3>
-        <div id="followups-list" class="list-stack"></div>
+        <nav class="sidebar-nav">
+          <button class="nav-item active" type="button" data-view="overview">
+            <span class="nav-ico" data-icon="layout-dashboard"></span>
+            <span>Overview</span>
+          </button>
+          <button class="nav-item" type="button" data-view="pipeline">
+            <span class="nav-ico" data-icon="kanban"></span>
+            <span>Deal Pipeline</span>
+            <span id="nav-badge-deals" class="nav-count">0</span>
+          </button>
+          <button class="nav-item" type="button" data-view="followups">
+            <span class="nav-ico" data-icon="calendar-clock"></span>
+            <span>Follow-Ups</span>
+            <span id="nav-badge-followups" class="nav-count nav-count-orange hidden">0</span>
+          </button>
+          <button class="nav-item" type="button" data-view="analytics">
+            <span class="nav-ico" data-icon="bar-chart-3"></span>
+            <span>Analytics</span>
+          </button>
+          <button class="nav-item" type="button" data-view="import">
+            <span class="nav-ico" data-icon="upload-cloud"></span>
+            <span>Import &amp; Export</span>
+          </button>
+        </nav>
       </div>
-      <div class="panel">
-        <h3>Source Conversion Analytics</h3>
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Source</th>
-              <th>Deals</th>
-              <th>Won</th>
-              <th>Conv. Rate</th>
-              <th>Won Revenue</th>
-            </tr>
-          </thead>
-          <tbody id="source-tbody"></tbody>
-        </table>
-      </div>
-    </section>
-  </main>
 
-  <!-- Deal Detail Drawer -->
-  <aside id="deal-drawer" class="drawer hidden" aria-hidden="true">
-    <div class="drawer-content">
-      <div class="drawer-head">
+      <div class="sidebar-footer">
+        <div class="storage-row" id="storage-status" title="Backend storage status">
+          <span class="status-dot"></span>
+          <span id="storage-label">Connecting...</span>
+        </div>
+        <div class="user-card">
+          <span id="admin-user-avatar" class="user-avatar">AD</span>
+          <div class="user-meta">
+            <div id="admin-user-name" class="user-name">Admin</div>
+            <div id="admin-user-role" class="user-role">Administrator</div>
+          </div>
+        </div>
+        <button id="btn-logout" class="btn-logout" type="button" title="Sign out">Sign out</button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Top Breadcrumb & Global Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-open-sidebar" class="icon-btn mobile-only" type="button" aria-label="Open navigation">
+            <span data-icon="menu"></span>
+          </button>
+          <div class="breadcrumb" aria-label="Breadcrumb">
+            <span class="crumb-root">Qwerty Nova</span>
+            <span class="crumb-sep">/</span>
+            <span id="breadcrumb-current" class="crumb-active">Overview</span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div class="global-search">
+            <span class="search-ico" data-icon="search"></span>
+            <input id="search-input" type="search" placeholder="Search deals, contacts..." aria-label="Search deals and contacts" />
+            <button id="btn-clear-search" class="icon-btn clear-btn hidden" type="button" aria-label="Clear search">
+              <span data-icon="x"></span>
+            </button>
+          </div>
+
+          <div class="notif-wrap">
+            <button id="btn-notifications" class="icon-btn notif-btn" type="button" aria-label="Follow-up notifications" aria-expanded="false">
+              <span data-icon="bell"></span>
+              <span id="notif-dot" class="notif-dot hidden"></span>
+            </button>
+            <div id="notif-popover" class="popover-panel hidden" role="region" aria-label="Due and overdue notifications">
+              <div class="popover-header">
+                <span>Follow-Up Alerts</span>
+                <span id="notif-count-badge" class="badge badge-orange">0</span>
+              </div>
+              <div id="notif-list" class="popover-list"></div>
+            </div>
+          </div>
+
+          <button id="btn-new-deal" class="btn btn-primary" type="button">
+            <span class="btn-ico" data-icon="plus"></span>
+            <span>New Deal</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Global Error Banner -->
+      <div id="global-error" class="alert-banner hidden" role="alert">
+        <span data-icon="alert-circle"></span>
+        <div class="alert-copy">
+          <strong>Unable to load CRM data</strong>
+          <span id="global-error-text">Verify the FastAPI server is running and try again.</span>
+        </div>
+        <button id="btn-retry-load" class="btn btn-secondary btn-sm" type="button">Retry</button>
+      </div>
+
+      <!-- ==============================================================
+           VIEW 1: SALES OVERVIEW
+           ============================================================== -->
+      <main id="view-overview" class="view-page">
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">Sales Overview</h1>
+            <p class="page-sub">Track your pipeline, monitor performance and manage revenue.</p>
+          </div>
+          <div class="page-actions">
+            <button id="btn-sync-1a" class="btn btn-secondary" type="button">
+              <span class="btn-ico" data-icon="refresh-cw"></span>
+              <span>Sync 1A Quotes</span>
+            </button>
+            <button class="btn btn-secondary" type="button" data-go-view="import">
+              <span class="btn-ico" data-icon="upload"></span>
+              <span>Import CSV</span>
+            </button>
+            <button id="btn-export-overview" class="btn btn-secondary" type="button">
+              <span class="btn-ico" data-icon="download"></span>
+              <span>Export CSV</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 4 KPI Cards -->
+        <section class="kpi-grid" aria-label="Sales overview metrics">
+          <article class="kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-label">Total Deals</span>
+              <span class="kpi-square sq-purple" data-icon="layers"></span>
+            </div>
+            <div id="kpi-count" class="kpi-val">0</div>
+            <div id="kpi-count-sub" class="kpi-sub">Active &amp; closed opportunities</div>
+          </article>
+
+          <article class="kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-label">Weighted Pipeline</span>
+              <span class="kpi-square sq-violet" data-icon="trending-up"></span>
+            </div>
+            <div id="kpi-weighted" class="kpi-val">₹0</div>
+            <div class="kpi-sub">Stage-probability forecast</div>
+          </article>
+
+          <article class="kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-label">Closed-Won Revenue</span>
+              <span class="kpi-square sq-green" data-icon="check-circle-2"></span>
+            </div>
+            <div id="kpi-won" class="kpi-val">₹0</div>
+            <div id="kpi-won-sub" class="kpi-sub">Realized revenue (separate)</div>
+          </article>
+
+          <article class="kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-label">Open Pipeline</span>
+              <span class="kpi-square sq-orange" data-icon="briefcase"></span>
+            </div>
+            <div id="kpi-open" class="kpi-val">₹0</div>
+            <div class="kpi-sub">Unweighted active deal value</div>
+          </article>
+        </section>
+
+        <!-- Row 2: Revenue Performance + Deal Activity -->
+        <section class="grid-2-asym">
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Revenue Performance</h2>
+                <p class="card-desc">Monthly closed-won &amp; open pipeline revenue</p>
+              </div>
+              <div class="chart-legend">
+                <span class="legend-item"><i class="dot dot-purple"></i>Pipeline</span>
+                <span class="legend-item"><i class="dot dot-green"></i>Won</span>
+              </div>
+            </div>
+            <div id="chart-revenue" class="chart-box"></div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Deals by Stage</h2>
+                <p class="card-desc">Stage volume &amp; weighted value</p>
+              </div>
+              <div class="chart-legend">
+                <span class="legend-item"><i class="dot dot-purple"></i>Weighted</span>
+                <span class="legend-item"><i class="dot dot-orange"></i>Count</span>
+              </div>
+            </div>
+            <div id="chart-stages" class="chart-box"></div>
+          </article>
+        </section>
+
+        <!-- Row 3: Pipeline Distribution + Lead Source Performance -->
+        <section class="grid-2-equal">
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Pipeline Distribution</h2>
+                <p id="donut-sub" class="card-desc">Deals across 6 stages</p>
+              </div>
+              <button class="link-btn" type="button" data-go-view="pipeline">View board</button>
+            </div>
+            <div id="chart-donut" class="donut-layout"></div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Lead Source Performance</h2>
+                <p class="card-desc">Conversion rate and won revenue by channel</p>
+              </div>
+              <button class="link-btn" type="button" data-go-view="analytics">Full report</button>
+            </div>
+            <div id="source-bars-list" class="source-bars-list"></div>
+          </article>
+        </section>
+
+        <!-- Row 4: Recent Deals + Upcoming Follow-Ups -->
+        <section class="grid-recent-fu">
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Recent Deals</h2>
+              </div>
+              <button class="link-btn" type="button" data-go-view="pipeline">Open pipeline</button>
+            </div>
+            <div class="table-responsive">
+              <table class="data-table clickable-rows">
+                <thead>
+                  <tr>
+                    <th>Company</th>
+                    <th>Contact</th>
+                    <th class="num">Deal Value</th>
+                    <th>Stage</th>
+                    <th class="num">Score</th>
+                    <th>Follow-Up</th>
+                  </tr>
+                </thead>
+                <tbody id="recent-deals-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Upcoming Follow-Ups</h2>
+              </div>
+              <button class="link-btn" type="button" data-go-view="followups">View all</button>
+            </div>
+            <div id="overview-followups" class="mini-fu-list"></div>
+          </article>
+        </section>
+      </main>
+
+      <!-- ==============================================================
+           VIEW 2: DEAL PIPELINE (KANBAN)
+           ============================================================== -->
+      <section id="view-pipeline" class="view-page hidden">
+        <div class="page-head">
+          <div class="pipeline-title-row">
+            <h1 class="page-title">Deal Pipeline</h1>
+            <span id="pipeline-meta-pill" class="pipeline-meta-text">0 deals · ₹0 total</span>
+          </div>
+          <div class="page-actions">
+            <div class="inline-search">
+              <span class="search-ico" data-icon="search"></span>
+              <input id="pipeline-filter-input" type="search" placeholder="Filter pipeline..." aria-label="Filter pipeline deals" />
+            </div>
+            <select id="stage-filter" class="dark-select" aria-label="Filter by stage">
+              <option value="">Stage: All</option>
+            </select>
+            <select id="source-filter" class="dark-select" aria-label="Filter by source">
+              <option value="">Source: All</option>
+            </select>
+            <button id="btn-export-pipeline" class="btn btn-secondary" type="button">
+              <span class="btn-ico" data-icon="download"></span>
+              <span>Export</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="kanban-board" class="kanban-board" role="region" aria-label="Six-stage Kanban board"></div>
+      </section>
+
+      <!-- ==============================================================
+           VIEW 3: FOLLOW-UP MANAGEMENT
+           ============================================================== -->
+      <section id="view-followups" class="view-page hidden">
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">Follow-Up Management</h1>
+            <p class="page-sub">Prioritized outreach queue with AI-assisted draft triggers.</p>
+          </div>
+          <div class="page-actions">
+            <span id="fu-summary-overdue" class="badge badge-danger-solid">0 Overdue</span>
+            <span id="fu-summary-today" class="badge badge-orange-solid">0 Due Today</span>
+          </div>
+        </div>
+
+        <div class="fu-board">
+          <div class="fu-col">
+            <div class="fu-col-head">
+              <span class="fu-col-title"><i class="dot dot-red"></i>Overdue</span>
+              <span id="fu-count-overdue" class="nav-count">0</span>
+            </div>
+            <div id="fu-col-overdue" class="fu-col-list"></div>
+          </div>
+
+          <div class="fu-col">
+            <div class="fu-col-head">
+              <span class="fu-col-title"><i class="dot dot-orange"></i>Due Today</span>
+              <span id="fu-count-today" class="nav-count">0</span>
+            </div>
+            <div id="fu-col-today" class="fu-col-list"></div>
+          </div>
+
+          <div class="fu-col">
+            <div class="fu-col-head">
+              <span class="fu-col-title"><i class="dot dot-purple"></i>Upcoming</span>
+              <span id="fu-count-upcoming" class="nav-count">0</span>
+            </div>
+            <div id="fu-col-upcoming" class="fu-col-list"></div>
+          </div>
+
+          <div class="fu-col">
+            <div class="fu-col-head">
+              <span class="fu-col-title"><i class="dot dot-green"></i>Completed</span>
+              <span id="fu-count-completed" class="nav-count">0</span>
+            </div>
+            <div id="fu-col-completed" class="fu-col-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==============================================================
+           VIEW 4: SALES ANALYTICS
+           ============================================================== -->
+      <section id="view-analytics" class="view-page hidden">
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">Sales Analytics</h1>
+            <p class="page-sub">Conversion funnel, stage revenue, and channel attribution.</p>
+          </div>
+          <div class="page-actions">
+            <button id="btn-export-analytics" class="btn btn-secondary" type="button">
+              <span class="btn-ico" data-icon="download"></span>
+              <span>Export Report</span>
+            </button>
+          </div>
+        </div>
+
+        <section class="kpi-grid">
+          <article class="kpi-card">
+            <div class="kpi-label">Closed-Won Revenue</div>
+            <div id="an-kpi-won" class="kpi-val">₹0</div>
+            <div class="kpi-sub text-green">Realized revenue</div>
+          </article>
+          <article class="kpi-card">
+            <div class="kpi-label">Weighted Pipeline</div>
+            <div id="an-kpi-weighted" class="kpi-val">₹0</div>
+            <div class="kpi-sub text-violet">Probability-adjusted</div>
+          </article>
+          <article class="kpi-card">
+            <div class="kpi-label">Win Rate</div>
+            <div id="an-kpi-winrate" class="kpi-val">0%</div>
+            <div class="kpi-sub">Won / Total deals</div>
+          </article>
+          <article class="kpi-card">
+            <div class="kpi-label">Total Deals</div>
+            <div id="an-kpi-total" class="kpi-val">0</div>
+            <div id="an-kpi-avg" class="kpi-sub text-orange">Avg ₹0</div>
+          </article>
+        </section>
+
+        <section class="grid-2-equal">
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Conversion Funnel</h2>
+                <p class="card-desc">Stage distribution across active &amp; won deals</p>
+              </div>
+            </div>
+            <div id="analytics-funnel" class="funnel-list"></div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Revenue by Stage</h2>
+                <p class="card-desc">Unweighted deal value across pipeline stages</p>
+              </div>
+            </div>
+            <div id="analytics-stage-bars" class="chart-box"></div>
+          </article>
+        </section>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Lead Source Breakdown</h2>
+            </div>
+          </div>
+          <div class="table-responsive">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Source</th>
+                  <th class="num">Leads</th>
+                  <th class="num">Won Deals</th>
+                  <th class="num">Conversion Rate</th>
+                  <th class="num">Revenue Generated</th>
+                </tr>
+              </thead>
+              <tbody id="source-tbody"></tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
+      <!-- ==============================================================
+           VIEW 5: CSV LEAD IMPORT & EXPORT
+           ============================================================== -->
+      <section id="view-import" class="view-page hidden">
+        <div class="page-head">
+          <div>
+            <h1 class="page-title">CSV Lead Import &amp; Export</h1>
+            <p class="page-sub">Bulk-upload leads into the pipeline or export current deal records with lead scores.</p>
+          </div>
+          <div class="page-actions">
+            <button id="btn-export-all" class="btn btn-secondary" type="button">
+              <span class="btn-ico" data-icon="download"></span>
+              <span>Export All Leads (CSV)</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="csv-dropzone" class="dropzone-card" tabindex="0" role="button" aria-label="Select or drop CSV file">
+          <span class="dropzone-badge" data-icon="file-spreadsheet"></span>
+          <h2 class="dropzone-title">Drop your CSV file here</h2>
+          <p class="dropzone-sub">UTF-8 encoded CSV matching the locked lead schema</p>
+          <div class="dropzone-actions">
+            <button id="btn-select-csv" class="btn btn-primary" type="button">
+              <span class="btn-ico" data-icon="upload"></span>
+              <span>Select CSV File</span>
+            </button>
+            <button id="btn-download-template" class="btn btn-secondary" type="button">Download Template</button>
+          </div>
+          <input id="csv-upload" type="file" accept=".csv,text/csv" hidden />
+        </div>
+
+        <article class="card">
+          <h2 class="card-title">Required CSV Columns</h2>
+          <p class="card-desc">Headers should match the locked deal schema:</p>
+          <div class="schema-pills">
+            <code class="schema-pill">name</code>
+            <code class="schema-pill">company</code>
+            <code class="schema-pill">email</code>
+            <code class="schema-pill">phone</code>
+            <code class="schema-pill">source</code>
+            <code class="schema-pill">deal value</code>
+            <code class="schema-pill">stage</code>
+            <code class="schema-pill">last contact date</code>
+          </div>
+        </article>
+
+        <article id="csv-preview-card" class="card hidden">
+          <div class="card-head">
+            <div>
+              <h2 id="csv-file-title" class="card-title">selected.csv</h2>
+              <p id="csv-file-stats" class="card-desc">0 rows parsed</p>
+            </div>
+            <span id="csv-ready-badge" class="badge badge-green">Ready</span>
+          </div>
+
+          <div class="validation-bar-wrap">
+            <div class="validation-bar-head">
+              <span>CSV Validation</span>
+              <span id="csv-valid-pct">100%</span>
+            </div>
+            <div class="progress-track"><div id="csv-valid-bar" class="progress-fill fill-purple"></div></div>
+          </div>
+
+          <div id="csv-warn-box" class="warn-box hidden"></div>
+          <div id="csv-result-box" class="success-box hidden"></div>
+
+          <div class="import-footer">
+            <button id="btn-clear-csv" class="btn btn-ghost" type="button">Cancel</button>
+            <button id="btn-run-import" class="btn btn-primary" type="button">Import Leads</button>
+          </div>
+        </article>
+      </section>
+    </div>
+  </div>
+
+  <!-- ==================================================================
+       DEAL DETAIL SLIDE-OVER DRAWER
+       ================================================================== -->
+  <div id="deal-drawer" class="drawer-overlay hidden" aria-hidden="true">
+    <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+      <div class="drawer-header">
         <div>
-          <span id="drawer-lead-id" class="muted"></span>
-          <h2 id="drawer-title">Deal Details</h2>
+          <div class="drawer-top-line">
+            <h2 id="drawer-title" class="drawer-title">Deal Details</h2>
+            <span id="drawer-stage-badge" class="badge badge-purple">New</span>
+            <span id="drawer-lead-id" class="badge badge-neutral">LD-0000</span>
+          </div>
+          <div class="drawer-sub-line">
+            <span id="drawer-contact-sub">—</span>
+            <span>·</span>
+            <strong id="drawer-value-sub">₹0</strong>
+          </div>
         </div>
-        <button id="btn-close-drawer" class="btn-icon" aria-label="Close">&times;</button>
+        <button id="btn-close-drawer" class="icon-btn" type="button" aria-label="Close deal drawer">
+          <span data-icon="x"></span>
+        </button>
       </div>
 
-      <div class="drawer-section">
-        <p><strong>Contact:</strong> <span id="drawer-contact"></span></p>
-        <p><strong>Service:</strong> <span id="drawer-service"></span> · <strong>Source:</strong> <span id="drawer-source"></span></p>
-        <p><strong>Deal Value:</strong> <span id="drawer-value"></span></p>
-        <p><strong>Lead Score:</strong> <span id="drawer-score" class="score-pill"></span></p>
-      </div>
+      <div class="drawer-body">
+        <!-- Score Ring + Breakdown Card -->
+        <section class="drawer-card score-card">
+          <div class="score-ring-wrap">
+            <svg viewBox="0 0 88 88" class="score-ring-svg">
+              <circle cx="44" cy="44" r="36" fill="none" stroke="#2A2A32" stroke-width="7"></circle>
+              <circle id="score-ring-arc" cx="44" cy="44" r="36" fill="none" stroke="#8B5CF6" stroke-width="7" stroke-linecap="round" stroke-dasharray="0 226.2" transform="rotate(-90 44 44)"></circle>
+            </svg>
+            <div class="score-ring-center">
+              <strong id="drawer-score-num">0</strong>
+              <span>/100</span>
+            </div>
+          </div>
 
-      <div class="drawer-section form-row">
-        <label>
-          Stage
-          <select id="drawer-stage"></select>
-        </label>
-        <label>
-          Follow-Up Date
-          <input id="drawer-followup" type="date" />
-        </label>
-        <button id="btn-save-deal" class="btn btn-primary">Save Changes</button>
-      </div>
+          <div class="score-bars">
+            <div class="score-row">
+              <div class="score-row-label"><span>Deal Size</span><span id="score-size-val">0 / 40</span></div>
+              <div class="progress-track"><div id="score-size-bar" class="progress-fill fill-purple"></div></div>
+            </div>
+            <div class="score-row">
+              <div class="score-row-label"><span>Recency</span><span id="score-recency-val">0 / 30</span></div>
+              <div class="progress-track"><div id="score-recency-bar" class="progress-fill fill-orange"></div></div>
+            </div>
+            <div class="score-row">
+              <div class="score-row-label"><span>Engagement</span><span id="score-engagement-val">0 / 30</span></div>
+              <div class="progress-track"><div id="score-engagement-bar" class="progress-fill fill-violet"></div></div>
+            </div>
+          </div>
+        </section>
 
-      <div class="drawer-section">
-        <h3>Follow-Up Draft Automator</h3>
-        <div class="inline-row">
-          <select id="draft-template">
-            <option value="auto">Auto (by stage)</option>
-            <option value="intro">Intro</option>
-            <option value="proposal_followup">Proposal Follow-Up</option>
-            <option value="closing">Closing</option>
-            <option value="checkin">Check-In</option>
-          </select>
-          <button id="btn-gen-draft" class="btn btn-secondary">Generate Draft</button>
+        <!-- Contact & Stage Management Card -->
+        <section class="drawer-card">
+          <dl class="overview-grid">
+            <div class="overview-item"><dt>Email</dt><dd id="drawer-email">—</dd></div>
+            <div class="overview-item"><dt>Phone</dt><dd id="drawer-phone">—</dd></div>
+            <div class="overview-item"><dt>Lead Source</dt><dd id="drawer-source">—</dd></div>
+            <div class="overview-item"><dt>Service</dt><dd id="drawer-service">—</dd></div>
+          </dl>
+
+          <div class="form-grid-2 mt-md">
+            <div class="form-field">
+              <label for="drawer-stage">Stage</label>
+              <select id="drawer-stage" class="dark-input"></select>
+            </div>
+            <div class="form-field">
+              <label for="drawer-followup">Follow-Up Date</label>
+              <input id="drawer-followup" class="dark-input" type="date" />
+            </div>
+          </div>
+
+          <div class="drawer-actions-row">
+            <button id="btn-save-deal" class="btn btn-primary" type="button">Save Changes</button>
+            <button id="btn-delete-deal" class="btn btn-danger-outline" type="button">Delete Deal</button>
+          </div>
+        </section>
+
+        <!-- AI Follow-Up Assistant Card -->
+        <section class="drawer-card ai-card">
+          <div class="ai-head">
+            <h3 class="ai-title">AI Follow-Up Assistant</h3>
+            <select id="draft-template" class="dark-select dark-select-sm" aria-label="Draft template">
+              <option value="auto">Auto (by stage)</option>
+              <option value="intro">Intro</option>
+              <option value="proposal_followup">Proposal Follow-Up</option>
+              <option value="closing">Closing</option>
+              <option value="checkin">Check-In</option>
+            </select>
+          </div>
+          <input id="draft-subject" class="dark-input mt-sm" type="text" placeholder="Subject: Follow-up email subject..." />
+          <textarea id="draft-body" class="dark-input mt-sm" rows="4" placeholder="Click Generate Draft to personalize a follow-up..."></textarea>
+          <div class="ai-footer">
+            <button id="btn-gen-draft" class="btn btn-primary" type="button">Generate Draft</button>
+            <span id="draft-mode-badge" class="badge badge-neutral hidden">Template</span>
+            <button id="btn-copy-draft" class="btn btn-secondary" type="button">Copy Message</button>
+          </div>
+        </section>
+
+        <!-- Activity Timeline -->
+        <section class="drawer-card">
+          <h3 class="drawer-section-title">Activity Timeline</h3>
+          <form id="activity-form" class="activity-form">
+            <select id="activity-type" class="dark-input" aria-label="Activity type">
+              <option value="call">Call</option>
+              <option value="email">Email</option>
+              <option value="note">Note</option>
+            </select>
+            <input id="activity-note" class="dark-input" type="text" placeholder="Log call, email, or note..." required />
+            <button id="btn-log-activity" type="submit" class="btn btn-primary">Log</button>
+          </form>
+          <ul id="activity-list" class="timeline"></ul>
+        </section>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ==================================================================
+       CREATE NEW DEAL MODAL
+       ================================================================== -->
+  <div id="new-deal-modal" class="modal-overlay hidden" aria-hidden="true">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="new-deal-title">
+      <div class="modal-header">
+        <div class="modal-title-wrap">
+          <span class="modal-icon-circle" data-icon="plus-circle"></span>
+          <div>
+            <h2 id="new-deal-title" class="modal-title">Create New Deal</h2>
+            <p class="modal-subtitle">Add a qualified opportunity to the Qwerty Nova pipeline.</p>
+          </div>
         </div>
-        <input id="draft-subject" class="draft-input" placeholder="Email subject..." readonly />
-        <textarea id="draft-body" class="draft-textarea" rows="5" placeholder="Click Generate Draft to personalize a follow-up..."></textarea>
+        <button id="btn-close-modal" class="icon-btn" type="button" aria-label="Close modal">
+          <span data-icon="x"></span>
+        </button>
       </div>
 
-      <div class="drawer-section">
-        <h3>Activity Timeline</h3>
-        <form id="activity-form" class="inline-row">
-          <select id="activity-type">
-            <option value="call">Call</option>
-            <option value="email">Email</option>
-            <option value="note">Note</option>
-          </select>
-          <input id="activity-note" type="text" placeholder="Log call or email note..." required />
-          <button type="submit" class="btn btn-primary">Log</button>
-        </form>
-        <ul id="activity-list" class="timeline"></ul>
-      </div>
-    </div>
-  </aside>
+      <div id="new-deal-error" class="form-error hidden" role="alert"></div>
 
-  <!-- New Deal Modal -->
-  <div id="new-deal-modal" class="modal hidden" aria-hidden="true">
-    <div class="modal-card">
-      <div class="drawer-head">
-        <h2>Add New Deal</h2>
-        <button id="btn-close-modal" class="btn-icon" aria-label="Close">&times;</button>
-      </div>
-      <form id="new-deal-form" class="modal-form">
-        <input name="name" placeholder="Contact Name *" required />
-        <input name="company" placeholder="Company *" required />
-        <input name="email" type="email" placeholder="Email" />
-        <input name="phone" placeholder="Phone" />
-        <select name="service_name" id="new-deal-service"></select>
-        <input name="deal_value" id="new-deal-value" type="number" min="0" step="1000" placeholder="Deal Value (INR) *" required />
-        <select name="source">
-          <option value="Website">Website</option>
-          <option value="Quote Portal">Quote Portal</option>
-          <option value="Referral">Referral</option>
-          <option value="LinkedIn">LinkedIn</option>
-          <option value="Cold Outreach">Cold Outreach</option>
-        </select>
-        <input name="follow_up_date" type="date" />
-        <button type="submit" class="btn btn-primary">Create Deal</button>
+      <form id="new-deal-form" class="modal-form" novalidate>
+        <input type="hidden" id="nd-stage" name="stage" value="New" />
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="nd-name">Contact name <span class="req">*</span></label>
+            <input id="nd-name" class="dark-input" name="name" type="text" placeholder="Aarav Mehta" required />
+          </div>
+          <div class="form-field">
+            <label for="nd-company">Company name <span class="req">*</span></label>
+            <input id="nd-company" class="dark-input" name="company" type="text" placeholder="Stratos Systems" required />
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="nd-email">Email</label>
+            <input id="nd-email" class="dark-input" name="email" type="email" placeholder="aarav@company.com" />
+          </div>
+          <div class="form-field">
+            <label for="nd-phone">Phone</label>
+            <input id="nd-phone" class="dark-input" name="phone" type="tel" placeholder="+91-98201-11001" />
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="new-deal-service">Service <span class="req">*</span></label>
+            <select id="new-deal-service" class="dark-input" name="service_name" required></select>
+          </div>
+          <div class="form-field">
+            <label for="new-deal-value">Deal value (INR) <span class="req">*</span></label>
+            <input id="new-deal-value" class="dark-input" name="deal_value" type="number" min="1" step="1000" placeholder="75000" required />
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-field">
+            <label for="nd-source">Lead source</label>
+            <select id="nd-source" class="dark-input" name="source">
+              <option value="Website">Website</option>
+              <option value="Quote Portal">Quote Portal</option>
+              <option value="Referral">Referral</option>
+              <option value="LinkedIn">LinkedIn</option>
+              <option value="Cold Outreach">Cold Outreach</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="nd-followup">Follow-up date</label>
+            <input id="nd-followup" class="dark-input" name="follow_up_date" type="date" />
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button id="btn-cancel-modal" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="btn-submit-deal" type="submit" class="btn btn-primary">
+            <span class="btn-ico" data-icon="check"></span>
+            <span>Create Deal</span>
+          </button>
+        </div>
       </form>
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <!-- Toast Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Admin-Only Login Gate (Project 1A style) -->
+  <div id="auth-gate" class="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="auth-card">
+      <div class="auth-brand-row">
+        <span class="brand-square">Q</span>
+        <div>
+          <div class="auth-eyebrow">QWERTY NOVA · ADMIN PORTAL</div>
+          <h2 id="auth-title">Sign in to Sales CRM</h2>
+        </div>
+      </div>
+      <p class="auth-sub">Restricted to authorized administrator accounts via Google or Admin ID &amp; Password.</p>
+
+      <div id="auth-error" class="form-error hidden" role="alert"></div>
+
+      <div id="google-auth-section" class="hidden">
+        <div id="google-signin-btn" class="google-btn-wrap"></div>
+        <div class="auth-divider"><span>or sign in with ID &amp; password</span></div>
+      </div>
+
+      <form id="auth-login-form" class="auth-form" novalidate>
+        <div class="form-field">
+          <label for="auth-identifier">Admin Username or Email</label>
+          <input id="auth-identifier" class="dark-input" type="text" autocomplete="username" placeholder="admin or admin@company.com" required />
+        </div>
+        <div class="form-field">
+          <label for="auth-password">Password</label>
+          <input id="auth-password" class="dark-input" type="password" autocomplete="current-password" placeholder="Enter admin password" required />
+        </div>
+        <button id="btn-auth-submit" type="submit" class="btn btn-primary auth-submit">Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

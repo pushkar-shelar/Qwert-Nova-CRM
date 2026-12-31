@@ -4,16 +4,29 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .db import database_url, db_session, enrich_deal, init_db, next_lead_id, now_iso, sync_1a_quotes_pg
+from .auth import (
+    AdminLoginRequest,
+    GoogleAuthRequest,
+    admin_required,
+    authenticate_admin_credentials,
+    authenticate_admin_google,
+    clear_admin_cookie,
+    google_client_id,
+    read_admin_session,
+    session_response,
+    set_admin_cookie,
+)
+from .db import database_url, db_session, enrich_deal, enrich_deals_batch, init_db, next_lead_id, now_iso, sync_1a_quotes_pg
 from .logic import (
     CLOSED_STAGES,
     KAEVRON_SERVICES,
@@ -193,12 +206,30 @@ app = FastAPI(
     version="1.0.0",
     description=(
         "Standalone FastAPI backend for Qwerty Nova's SMB CRM, Lead Pipeline & Follow-Up Automator. "
-        "Supports local SQLite or Supabase Postgres (with Project 1A quote sync). "
-        "Endpoints currently have no client authentication; GEMINI_API_KEY is server-side only."
+        "Supports local SQLite or Supabase Postgres (with Project 1A quote sync) and admin-only authentication."
     ),
     openapi_tags=OPENAPI_TAGS,
     lifespan=lifespan,
 )
+logger = logging.getLogger("qwerty_nova_crm")
+MAX_CSV_BYTES = 5 * 1024 * 1024
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled error in CRM API: %s", type(exc).__name__)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 
 @app.get("/api/health", tags=["CRM"])
@@ -206,12 +237,43 @@ def health() -> dict[str, str]:
     return {"status": "ok", "storage": "supabase-postgres" if database_url() else "sqlite"}
 
 
-@app.get("/api/meta", tags=["CRM"])
+@app.get("/api/admin/config", tags=["CRM"])
+def admin_config() -> dict[str, str]:
+    return {"googleClientId": google_client_id()}
+
+
+@app.get("/api/admin/session", tags=["CRM"])
+def admin_session(request: Request) -> dict:
+    return session_response(read_admin_session(request))
+
+
+@app.post("/api/admin/login", tags=["CRM"])
+def admin_login(payload: AdminLoginRequest, request: Request, response: Response) -> dict:
+    ident = payload.identifier or payload.username
+    user = authenticate_admin_credentials(ident, payload.password)
+    set_admin_cookie(response, request, **user)
+    return session_response({"role": "admin", **user})
+
+
+@app.post("/api/admin/google", tags=["CRM"])
+def admin_google_login(payload: GoogleAuthRequest, request: Request, response: Response) -> dict:
+    user = authenticate_admin_google(payload.credential)
+    set_admin_cookie(response, request, **user)
+    return session_response({"role": "admin", **user})
+
+
+@app.post("/api/admin/logout", tags=["CRM"])
+def admin_logout(request: Request, response: Response) -> dict:
+    clear_admin_cookie(response, request)
+    return session_response(None)
+
+
+@app.get("/api/meta", tags=["CRM"], dependencies=[Depends(admin_required)])
 def get_meta() -> dict[str, object]:
     return {"stages": STAGES, "services": KAEVRON_SERVICES}
 
 
-@app.post("/api/sync-quotes", tags=["CRM"])
+@app.post("/api/sync-quotes", tags=["CRM"], dependencies=[Depends(admin_required)])
 def sync_quotes() -> dict[str, int]:
     with db_session() as (conn, is_pg):
         if not is_pg:
@@ -219,16 +281,16 @@ def sync_quotes() -> dict[str, int]:
         return {"synced": sync_1a_quotes_pg(conn)}
 
 
-@app.get("/api/deals", tags=["CRM"])
+@app.get("/api/deals", tags=["CRM"], dependencies=[Depends(admin_required)])
 def list_deals() -> list[dict]:
     with db_session() as (conn, is_pg):
         if is_pg:
             sync_1a_quotes_pg(conn)
         rows = conn.execute("SELECT * FROM crm_deals ORDER BY id DESC").fetchall()
-        return [enrich_deal(conn, r, is_pg) for r in rows]
+        return enrich_deals_batch(conn, rows, is_pg)
 
 
-@app.post("/api/deals", status_code=201, tags=["CRM"])
+@app.post("/api/deals", status_code=201, tags=["CRM"], dependencies=[Depends(admin_required)])
 def create_deal(payload: DealCreate) -> dict:
     ts = now_iso()
     last_contact = payload.last_contact_date or ts[:10]
@@ -268,7 +330,7 @@ def create_deal(payload: DealCreate) -> dict:
         return enrich_deal(conn, row, is_pg)
 
 
-@app.patch("/api/deals/{deal_id}", tags=["CRM"])
+@app.patch("/api/deals/{deal_id}", tags=["CRM"], dependencies=[Depends(admin_required)])
 def update_deal(deal_id: int, payload: DealUpdate) -> dict:
     with db_session() as (conn, is_pg):
         p = "%s" if is_pg else "?"
@@ -295,7 +357,7 @@ def update_deal(deal_id: int, payload: DealUpdate) -> dict:
         return enrich_deal(conn, updated, is_pg)
 
 
-@app.delete("/api/deals/{deal_id}", tags=["CRM"])
+@app.delete("/api/deals/{deal_id}", tags=["CRM"], dependencies=[Depends(admin_required)])
 def delete_deal(deal_id: int) -> dict[str, bool]:
     with db_session() as (conn, is_pg):
         p = "%s" if is_pg else "?"
@@ -305,7 +367,7 @@ def delete_deal(deal_id: int) -> dict[str, bool]:
         return {"deleted": True}
 
 
-@app.post("/api/deals/{deal_id}/activities", status_code=201, tags=["CRM"])
+@app.post("/api/deals/{deal_id}/activities", status_code=201, tags=["CRM"], dependencies=[Depends(admin_required)])
 def add_activity(deal_id: int, payload: ActivityCreate) -> dict:
     ts = now_iso()
     with db_session() as (conn, is_pg):
@@ -331,6 +393,7 @@ def add_activity(deal_id: int, payload: ActivityCreate) -> dict:
     tags=["AI Drafts"],
     summary="Generate follow-up email draft",
     response_model=None,
+    dependencies=[Depends(admin_required)],
     responses={
         200: {
             "model": DraftResponse,
@@ -366,6 +429,7 @@ def draft_followup(deal_id: int, payload: DraftRequest) -> dict[str, str]:
     tags=["Analytics"],
     summary="Get pipeline forecast and source conversion summary",
     response_model=None,
+    dependencies=[Depends(admin_required)],
     responses={
         200: {
             "model": PipelineSummary,
@@ -392,6 +456,7 @@ def pipeline_summary() -> dict:
     tags=["Follow-ups"],
     summary="List scheduled open follow-ups",
     response_model=None,
+    dependencies=[Depends(admin_required)],
     responses={
         200: {
             "model": list[FollowUpItem],
@@ -450,6 +515,7 @@ def list_follow_ups() -> list[dict]:
     tags=["CSV"],
     summary="Import leads from CSV",
     response_model=None,
+    dependencies=[Depends(admin_required)],
     responses={
         200: {
             "model": CsvImportResponse,
@@ -491,7 +557,9 @@ async def import_leads_csv(file: UploadFile = File(...)) -> dict[str, Any]:
     values, unknown stages, and non-`YYYY-MM-DD` dates per row in `errors`. Deduplicates by
     normalized `email` and `name + company` (reporting skipped duplicates in `warnings`).
     """
-    raw = await file.read()
+    raw = await file.read(MAX_CSV_BYTES + 1)
+    if len(raw) > MAX_CSV_BYTES:
+        raise HTTPException(status_code=413, detail="CSV file exceeds 5 MB limit")
     text = raw.decode("utf-8-sig", errors="replace")
     if not text.strip():
         raise HTTPException(status_code=400, detail="CSV file is empty or missing a header row.")
@@ -693,6 +761,7 @@ async def import_leads_csv(file: UploadFile = File(...)) -> dict[str, Any]:
     tags=["CSV"],
     summary="Export deals to CSV",
     response_class=Response,
+    dependencies=[Depends(admin_required)],
     responses={
         200: {
             "description": "Downloadable 10-column CSV file (`qwerty_nova_leads.csv`).",

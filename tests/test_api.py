@@ -38,18 +38,36 @@ class TestCrmApi(unittest.TestCase):
 
         self.client_ctx = TestClient(app)
         self.client = self.client_ctx.__enter__()
+        self.client.post(
+            "/api/admin/login",
+            json={"identifier": os.getenv("QN_ADMIN_USER", "admin"), "password": os.getenv("QN_ADMIN_PASSWORD", "demo-change-me")},
+        )
+        login_res = self.client.post(
+            "/api/admin/login",
+            json={"identifier": os.getenv("QN_ADMIN_USER", "admin"), "password": os.getenv("QN_ADMIN_PASSWORD", "demo-change-me")},
+        )
+        self.assertEqual(login_res.status_code, 200)
 
     def tearDown(self) -> None:
         self.client_ctx.__exit__(None, None, None)
         self.tmp_dir.cleanup()
 
     def test_seed_and_summary(self) -> None:
+        self.client.post(
+            "/api/deals",
+            json={
+                "name": "Test Contact",
+                "company": "Test Co",
+                "deal_value": 100000,
+                "stage": "Proposal Sent",
+            },
+        )
         deals = self.client.get("/api/deals").json()
-        self.assertGreaterEqual(len(deals), 8)
+        self.assertEqual(len(deals), 1)
 
         summary = self.client.get("/api/pipeline/summary").json()
-        self.assertGreater(summary["weighted_pipeline_value"], 0)
-        self.assertGreater(summary["closed_won_revenue"], 0)
+        self.assertEqual(summary["weighted_pipeline_value"], 50000.0)
+        self.assertEqual(summary["closed_won_revenue"], 0.0)
 
     def test_friday_demo_flow_csv_to_closed_won(self) -> None:
         before = self.client.get("/api/pipeline/summary").json()
@@ -80,9 +98,38 @@ class TestCrmApi(unittest.TestCase):
         self.assertAlmostEqual(after["closed_won_revenue"], before["closed_won_revenue"] + 100000)
         self.assertAlmostEqual(after["weighted_pipeline_value"], before["weighted_pipeline_value"])
 
+    def test_production_security_headers_and_csv_safety(self) -> None:
+        health = self.client.get("/api/health")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(health.headers.get("x-frame-options"), "DENY")
+        self.assertEqual(health.headers.get("cache-control"), "no-store")
+
+        empty_csv = self.client.post(
+            "/api/leads/import",
+            files={"file": ("empty.csv", b"", "text/csv")},
+        )
+        self.assertEqual(empty_csv.status_code, 400)
+
+        self.client.post(
+            "/api/deals",
+            json={"name": "=CMD()", "company": "Safe Co", "deal_value": 50000},
+        )
+        exported = self.client.get("/api/leads/export")
+        self.assertEqual(exported.status_code, 200)
+        self.assertIn("'=CMD()", exported.text)
+
     def test_activity_log_and_followup_draft(self) -> None:
-        deals = self.client.get("/api/deals").json()
-        target = deals[0]
+        created = self.client.post(
+            "/api/deals",
+            json={
+                "name": "Neha",
+                "company": "Acme Corp",
+                "deal_value": 80000,
+                "stage": "Contacted",
+            },
+        ).json()
+        target = created
 
         act = self.client.post(
             f"/api/deals/{target['id']}/activities",
@@ -408,6 +455,10 @@ class TestSourceConversionAnalytics(unittest.TestCase):
                 from backend.main import app
 
                 with TestClient(app) as client:
+                    client.post(
+                        "/api/admin/login",
+                        json={"identifier": os.getenv("QN_ADMIN_USER", "admin"), "password": os.getenv("QN_ADMIN_PASSWORD", "demo-change-me")},
+                    )
                     empty_res = client.get("/api/pipeline/summary")
                     self.assertEqual(empty_res.status_code, 200)
                     self.assertEqual(empty_res.json()["total_deals"], 0)
@@ -460,6 +511,14 @@ class TestCsvImportExport(unittest.TestCase):
 
         self.client_ctx = TestClient(app)
         self.client = self.client_ctx.__enter__()
+        self.client.post(
+            "/api/admin/login",
+            json={"identifier": os.getenv("QN_ADMIN_USER", "admin"), "password": os.getenv("QN_ADMIN_PASSWORD", "demo-change-me")},
+        )
+        self.client.post(
+            "/api/admin/login",
+            json={"identifier": os.getenv("QN_ADMIN_USER", "admin"), "password": os.getenv("QN_ADMIN_PASSWORD", "demo-change-me")},
+        )
 
     def tearDown(self) -> None:
         self.client_ctx.__exit__(None, None, None)
@@ -705,6 +764,10 @@ class TestCsvImportExport(unittest.TestCase):
                 from backend.main import app
 
                 with TestClient(app) as fresh_client:
+                    fresh_client.post(
+                        "/api/admin/login",
+                        json={"identifier": os.getenv("QN_ADMIN_USER", "admin"), "password": os.getenv("QN_ADMIN_PASSWORD", "demo-change-me")},
+                    )
                     imp2 = fresh_client.post(
                         "/api/leads/import",
                         files={"file": ("export.csv", exp.text.encode("utf-8"), "text/csv")},
@@ -741,6 +804,10 @@ class TestCsvFormulaInjection(unittest.TestCase):
 
         self.client_ctx = TestClient(app)
         self.client = self.client_ctx.__enter__()
+        self.client.post(
+            "/api/admin/login",
+            json={"identifier": os.getenv("QN_ADMIN_USER", "admin"), "password": os.getenv("QN_ADMIN_PASSWORD", "demo-change-me")},
+        )
 
     def tearDown(self) -> None:
         self.client_ctx.__exit__(None, None, None)
@@ -898,6 +965,10 @@ class TestCsvFormulaInjection(unittest.TestCase):
                 from backend.main import app
 
                 with TestClient(app) as fresh_client:
+                    fresh_client.post(
+                        "/api/admin/login",
+                        json={"identifier": os.getenv("QN_ADMIN_USER", "admin"), "password": os.getenv("QN_ADMIN_PASSWORD", "demo-change-me")},
+                    )
                     imp = fresh_client.post(
                         "/api/leads/import",
                         files={"file": ("export.csv", exp.text.encode("utf-8"), "text/csv")},
@@ -973,6 +1044,10 @@ class TestCsvFormulaInjection(unittest.TestCase):
                 from backend.main import app
 
                 with TestClient(app) as client2:
+                    client2.post(
+                        "/api/admin/login",
+                        json={"identifier": os.getenv("QN_ADMIN_USER", "admin"), "password": os.getenv("QN_ADMIN_PASSWORD", "demo-change-me")},
+                    )
                     imp2 = client2.post(
                         "/api/leads/import",
                         files={"file": ("cycle1.csv", exp1.text.encode("utf-8"), "text/csv")},
@@ -1004,6 +1079,90 @@ class TestCsvFormulaInjection(unittest.TestCase):
                     self.assertEqual(reimp.status_code, 200)
                     self.assertEqual(reimp.json()["imported"], 0)
                     self.assertEqual(reimp.json()["skipped"], 2)
+
+
+class TestAdminAuth(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "DATABASE_URL": "",
+                "CRM_DB_PATH": str(Path(self.tmp_dir.name) / "auth_test.sqlite3"),
+                "QN_ADMIN_USER": "admin",
+                "QN_ADMIN_PASSWORD": "demo-change-me",
+                "QN_ADMIN_EMAILS": "boss@qwertynova.example",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        from backend.main import app
+
+        self.client_ctx = TestClient(app)
+        self.client = self.client_ctx.__enter__()
+
+    def tearDown(self) -> None:
+        self.client_ctx.__exit__(None, None, None)
+        self.env_patch.stop()
+        self.tmp_dir.cleanup()
+
+    def test_requires_admin_auth_on_crm_endpoints(self) -> None:
+        for method, path in [
+            ("GET", "/api/deals"),
+            ("GET", "/api/pipeline/summary"),
+            ("GET", "/api/follow-ups"),
+            ("GET", "/api/leads/export"),
+        ]:
+            res = self.client.request(method, path)
+            self.assertEqual(res.status_code, 401, f"Expected 401 for {path}")
+
+        self.assertEqual(self.client.get("/api/health").status_code, 200)
+        self.assertFalse(self.client.get("/api/admin/session").json()["authenticated"])
+
+    def test_id_password_login_and_logout(self) -> None:
+        bad = self.client.post("/api/admin/login", json={"identifier": "admin", "password": "wrong"})
+        self.assertEqual(bad.status_code, 401)
+
+        ok = self.client.post("/api/admin/login", json={"identifier": "admin", "password": "demo-change-me"})
+        self.assertEqual(ok.status_code, 200)
+        self.assertTrue(ok.json()["authenticated"])
+        self.assertEqual(ok.json()["role"], "admin")
+
+        self.assertEqual(self.client.get("/api/deals").status_code, 200)
+
+        out = self.client.post("/api/admin/logout")
+        self.assertEqual(out.status_code, 200)
+        self.assertFalse(out.json()["authenticated"])
+        self.assertEqual(self.client.get("/api/deals").status_code, 401)
+
+    def test_non_admin_portal_user_rejected(self) -> None:
+        import hashlib
+
+        salt = "testsalt"
+        dk = hashlib.pbkdf2_hmac("sha256", b"ClientPass123!", salt.encode(), 120_000).hex()
+        fake_client = {
+            "username": "client1",
+            "email": "client1@example.com",
+            "full_name": "Client User",
+            "password_hash": f"pbkdf2_sha256${salt}${dk}",
+            "role": "client",
+        }
+        with patch("backend.auth._lookup_portal_user", return_value=fake_client):
+            res = self.client.post("/api/admin/login", json={"identifier": "client1", "password": "ClientPass123!"})
+            self.assertEqual(res.status_code, 403)
+
+    def test_google_login_admin_only(self) -> None:
+        with patch("backend.auth.verify_google_id_token", return_value={"email": "outsider@example.com", "name": "Outsider", "picture": ""}), \
+             patch("backend.auth._lookup_portal_user", return_value=None):
+            res = self.client.post("/api/admin/google", json={"credential": "x" * 20})
+            self.assertEqual(res.status_code, 403)
+
+        with patch("backend.auth.verify_google_id_token", return_value={"email": "boss@qwertynova.example", "name": "Boss", "picture": ""}), \
+             patch("backend.auth._lookup_portal_user", return_value=None):
+            res = self.client.post("/api/admin/google", json={"credential": "x" * 20})
+            self.assertEqual(res.status_code, 200)
+            self.assertTrue(res.json()["authenticated"])
+            self.assertEqual(self.client.get("/api/deals").status_code, 200)
 
 
 if __name__ == "__main__":
