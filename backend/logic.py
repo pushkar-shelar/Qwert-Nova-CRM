@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime
 import json
 import logging
+import math
 import os
 import re
 from typing import Any
@@ -178,6 +179,168 @@ def compute_pipeline_summary(deals: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 CLOSED_STAGES: tuple[str, ...] = ("Closed-Won", "Closed-Lost")
+
+_STAGE_BY_KEY: dict[str, str] = {stage.casefold(): stage for stage in STAGES}
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_CURRENCY_PREFIX_RE = re.compile(r"^(?:₹|inr|rs\.?)\s*", re.IGNORECASE)
+_CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
+def _starts_with_csv_formula_trigger(value: str) -> bool:
+    """Return True if value begins with a spreadsheet formula trigger (optionally after spaces)."""
+    return bool(value) and value.lstrip(" ").startswith(_CSV_FORMULA_PREFIXES)
+
+
+def sanitize_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula triggers on exported CSV text cells (CWE-1236).
+
+    Non-string values (e.g., numeric deal_value) and ordinary text are returned unchanged.
+    Does not mutate database values.
+    """
+    if not isinstance(value, str):
+        return value
+    if _starts_with_csv_formula_trigger(value):
+        return "'" + value
+    return value
+
+
+def unescape_csv_formula_prefix(value: str) -> str:
+    """Remove one export-added leading apostrophe immediately followed by a formula trigger.
+
+    Handles direct triggers (e.g. ``'=1+1``, ``'+91-98111-22001``) and triggers after leading
+    spaces (e.g. ``'  =1+1``). Ordinary leading apostrophes (e.g. ``'O'Reilly``) are preserved.
+
+    Inherent ambiguity: a user-entered literal value starting with ``'`` immediately followed
+    by a formula trigger (or spaces + trigger), such as ``'=foo``, is indistinguishable from an
+    export-escaped ``=foo`` and will lose that single leading apostrophe on re-import.
+    """
+    if len(value) >= 2 and value[0] == "'" and _starts_with_csv_formula_trigger(value[1:]):
+        return value[1:]
+    return value
+_CSV_HEADER_ALIASES: dict[str, str] = {
+    "contact_name": "name",
+    "full_name": "name",
+    "lead_name": "name",
+    "company_name": "company",
+    "organization": "company",
+    "organisation": "company",
+    "email_address": "email",
+    "phone_number": "phone",
+    "mobile": "phone",
+    "lead_source": "source",
+    "service": "service_name",
+    "value": "deal_value",
+    "amount": "deal_value",
+    "deal_amount": "deal_value",
+    "deal_size": "deal_value",
+    "price": "deal_value",
+    "budget": "deal_value",
+    "pipeline_stage": "stage",
+    "status": "stage",
+    "last_contact": "last_contact_date",
+    "last_contacted": "last_contact_date",
+    "last_contacted_date": "last_contact_date",
+    "follow_up": "follow_up_date",
+    "followup_date": "follow_up_date",
+    "followup": "follow_up_date",
+    "next_follow_up": "follow_up_date",
+    "next_follow_up_date": "follow_up_date",
+}
+
+
+def normalize_csv_header(header: str) -> str:
+    """Normalize a CSV column header and map known aliases to canonical field names."""
+    cleaned = header.lstrip("\ufeff").strip().lower()
+    cleaned = re.sub(r"[\s\-]+", "_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    return _CSV_HEADER_ALIASES.get(cleaned, cleaned)
+
+
+def parse_csv_deal_value(raw: str) -> tuple[float | None, str | None]:
+    """Parse and validate a CSV deal value string. Returns (value, error_message)."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return 0.0, None
+
+    sign = ""
+    if cleaned[0] in ("+", "-"):
+        sign = cleaned[0]
+        cleaned = cleaned[1:].strip()
+
+    cleaned = _CURRENCY_PREFIX_RE.sub("", cleaned).strip()
+
+    if cleaned and cleaned[0] in ("+", "-"):
+        if sign:
+            return None, f"Invalid deal_value '{raw}': malformed sign."
+        sign = cleaned[0]
+        cleaned = cleaned[1:].strip()
+
+    if not cleaned:
+        return None, f"Invalid deal_value '{raw}': missing numeric amount."
+
+    no_commas = cleaned.replace(",", "")
+    if not re.fullmatch(r"\d+(?:\.\d+)?|\.\d+", no_commas):
+        return None, f"Invalid deal_value '{raw}': must be a valid finite number."
+
+    if "," in cleaned and not re.fullmatch(
+        r"(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})*,\d{3})(?:\.\d+)?",
+        cleaned,
+    ):
+        return None, f"Invalid deal_value '{raw}': malformed thousands separators."
+
+    try:
+        value = float(f"{sign}{no_commas}")
+    except ValueError:
+        return None, f"Invalid deal_value '{raw}': must be a valid finite number."
+
+    if not math.isfinite(value):
+        return None, f"Invalid deal_value '{raw}': must be a finite number."
+    if value < 0:
+        return None, f"Invalid deal_value '{raw}': negative values are not allowed."
+
+    return value, None
+
+
+def validate_csv_stage(raw: str) -> tuple[str | None, str | None, str | None]:
+    """Validate a CSV stage value. Returns (canonical_stage, warning_message, error_message)."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return "New", None, None
+
+    canonical = _STAGE_BY_KEY.get(cleaned.casefold())
+    if canonical is None:
+        return (
+            None,
+            None,
+            f"Invalid stage '{cleaned}'. Expected one of: {', '.join(STAGES)}.",
+        )
+
+    warning = f"Stage '{cleaned}' normalized to '{canonical}'." if cleaned != canonical else None
+    return canonical, warning, None
+
+
+def validate_csv_iso_date(raw: str, field_name: str, default: str = "") -> tuple[str | None, str | None]:
+    """Validate a strict YYYY-MM-DD date string. Returns (normalized_date, error_message)."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return default, None
+    if not _ISO_DATE_RE.match(cleaned):
+        return None, f"Invalid {field_name} '{cleaned}': expected ISO date format YYYY-MM-DD."
+    try:
+        parsed = date.fromisoformat(cleaned)
+    except ValueError:
+        return None, f"Invalid {field_name} '{cleaned}': not a valid calendar date."
+    return parsed.isoformat(), None
+
+
+def normalize_email_key(email: str | None) -> str:
+    return (email or "").strip().casefold()
+
+
+def normalize_name_company_key(name: str | None, company: str | None) -> tuple[str, str]:
+    norm_name = " ".join((name or "").split()).casefold()
+    norm_company = " ".join((company or "").split()).casefold()
+    return norm_name, norm_company
 
 
 def classify_followup(

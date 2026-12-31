@@ -2,7 +2,7 @@
 
 **Owner:** Pooja  
 **Project:** Qwerty Nova — Project 2A: SMB CRM, Lead Pipeline & Follow-Up Automator (Week 2)  
-**Tech Lead / Backend:** Pushkar Shelar · **Full-Stack + AI:** Anuj · **Coordinator:** Tanishka
+**Tech Lead / Backend:** Pushkar Shelar · **Full-Stack + AI:** Anuj · **Coordinator:** Tanishka · **API Reference:** [docs/API.md](API.md)
 
 ---
 
@@ -47,8 +47,8 @@ Every deal returned by `GET /api/deals` has these exact fields:
   "service_name": "AI chatbot",
   "deal_value": 135000.0,
   "stage": "Proposal Sent",
-  "lead_score": 78,
-  "score_breakdown": { "total": 78, "deal_size": 27, "recency": 30, "engagement": 21 },
+  "lead_score": 65,
+  "score_breakdown": { "total": 65, "deal_size": 27, "recency": 30, "engagement": 8 },
   "last_contact_date": "2026-12-27",
   "follow_up_date": "2026-12-30",
   "activities": [
@@ -65,9 +65,12 @@ Every deal returned by `GET /api/deals` has these exact fields:
 - `POST /api/deals` — creates a new deal.
 - `PATCH /api/deals/{id}` — updates `stage`, `follow_up_date`, or deal fields (auto-logs stage change).
 - `POST /api/deals/{id}/activities` — logs `{ "activity_type": "call" | "email" | "note", "note": "..." }`.
-- `GET /api/pipeline/summary` — returns `weighted_pipeline_value`, `closed_won_revenue`, `by_stage`, and `by_source`.
-- `POST /api/leads/import` — `multipart/form-data` CSV upload.
-- `GET /api/leads/export` — downloads CSV.
+- `GET /api/pipeline/summary` — returns `total_deals`, `open_pipeline_value`, `weighted_pipeline_value`, `closed_won_revenue`, `closed_lost_value`, `by_stage`, and `by_source`.
+- `GET /api/follow-ups` — returns open deals with valid `follow_up_date` sorted by `overdue`, `due_today`, `upcoming`, with `deal_id`, `status`, and `days_overdue`.
+- `POST /api/leads/import` — `multipart/form-data` CSV upload returning `{ imported, skipped, errors, warnings }`; `errors` and `warnings` contain `{ row, field, message }` items (validation failures vs. skipped duplicates/non-blocking notices).
+- `GET /api/leads/export` — downloads 10-column CSV (`qwerty_nova_leads.csv`, including `service_name` and `follow_up_date`).
+
+See [docs/API.md](API.md) for complete request/response schemas and error details.
 
 ---
 

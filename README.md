@@ -18,21 +18,30 @@ venv\Scripts\python.exe -m pip install -r requirements.txt
 venv\Scripts\python.exe -m uvicorn backend.main:app --reload
 ```
 
-Open **http://127.0.0.1:8000** (API docs: **http://127.0.0.1:8000/docs**).
+Open **http://127.0.0.1:8000** (interactive API docs: **http://127.0.0.1:8000/docs**, Markdown API reference: [docs/API.md](docs/API.md)).
 
-## 2. Connect Supabase (Project 1A Database Sync)
-Copy `.env.example` to `.env` and add your Supabase `DATABASE_URL`:
+## 2. Environment Configuration & Supabase (Project 1A Sync)
+Copy `.env.example` to `.env` and configure any optional variables:
 ```env
 DATABASE_URL=postgresql://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres
 QN_SEED_DEMO=1
+GEMINI_API_KEY=
+CRM_DB_PATH=
 ```
-When `DATABASE_URL` is set, the CRM stores deals/activities in Supabase Postgres and automatically syncs quotes from Project 1A's `quotes` table. Without `DATABASE_URL`, it runs locally on SQLite (`data/crm.sqlite3`).
+- **`DATABASE_URL`:** When set, the CRM stores deals and activities in Supabase Postgres and automatically syncs new quotes from Project 1A (`quote_requests` table if present, otherwise `quotes`). Without `DATABASE_URL`, it runs locally on SQLite (`data/crm.sqlite3`).
+- **`QN_SEED_DEMO`:** Set to `1` to seed sample CRM deals on first run when `crm_deals` is empty (`0` to disable).
+- **`GEMINI_API_KEY`:** Optional server-side key for AI-personalized follow-up drafts on `POST /api/deals/{deal_id}/draft-followup` (sent via the `x-goog-api-key` header). When blank or unavailable, the endpoint automatically falls back to deterministic templates.
+- **`CRM_DB_PATH`:** Optional override path for the local SQLite database file (defaults to `data/crm.sqlite3`).
 
-## 3. Run Tests
+## 3. Sample CSV Files
+- **`data/sample_leads.csv`** — 12 realistic Indian SMB lead records using the original 8-column header (`name,company,email,phone,source,deal value,stage,last contact date`).
+- **`data/sample_leads_full.csv`** — the same 12 records with `service_name` and `follow_up_date` appended to match the 10-column export format and exercise service alignment and follow-up reminders.
+
+## 4. Run Tests
 
 ```powershell
 venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-## 4. Friday Demo Flow
-`Import leads (data/sample_leads.csv)` $\rightarrow$ `Move a deal to Closed-Won` $\rightarrow$ `View updated weighted pipeline revenue`
+## 5. Friday Demo Flow
+`Import leads (data/sample_leads.csv or data/sample_leads_full.csv)` $\rightarrow$ `Move a deal to Closed-Won` $\rightarrow$ `View updated weighted pipeline revenue`
