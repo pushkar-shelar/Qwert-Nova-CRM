@@ -1733,9 +1733,23 @@ function wireEvents() {
       const form = new FormData();
       form.append("file", state.pendingCsvFile);
       const res = await api("/api/leads/import", { method: "POST", body: form });
-      resBox.textContent = `Imported ${res.imported} leads (${res.skipped} skipped).`;
+      const details = [];
+      if (Array.isArray(res.errors)) {
+        for (const e of res.errors.slice(0, 5)) {
+          details.push(`Row ${e.row} (${e.field}): ${e.message}`);
+        }
+      }
+      if (Array.isArray(res.warnings)) {
+        for (const w of res.warnings.slice(0, 3)) {
+          details.push(`Row ${w.row} (${w.field}): ${w.message}`);
+        }
+      }
+      resBox.textContent = `Imported ${res.imported} leads (${res.skipped} skipped).` + (details.length ? ` — ${details.join(" | ")}` : "");
       resBox.classList.remove("hidden");
-      showToast(`Imported ${res.imported} leads`, "success");
+      showToast(
+        res.imported > 0 ? `Imported ${res.imported} leads` : `0 leads imported (${res.skipped} skipped)`,
+        res.imported > 0 ? "success" : "error"
+      );
       await loadAll();
     } catch (err) {
       showToast(err.message, "error");
