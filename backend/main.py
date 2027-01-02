@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -20,13 +20,26 @@ from .auth import (
     admin_required,
     authenticate_admin_credentials,
     authenticate_admin_google,
+    check_login_rate_limit,
     clear_admin_cookie,
+    clear_login_failures,
     google_client_id,
     read_admin_session,
+    record_login_failure,
     session_response,
     set_admin_cookie,
 )
-from .db import database_url, db_session, enrich_deal, enrich_deals_batch, init_db, next_lead_id, now_iso, sync_1a_quotes_pg
+from .db import (
+    database_url,
+    db_session,
+    enrich_deal,
+    enrich_deals_batch,
+    init_db,
+    next_lead_id,
+    now_iso,
+    push_stage_to_1a_quote,
+    sync_1a_quotes_pg,
+)
 from .logic import (
     CLOSED_STAGES,
     KAEVRON_SERVICES,
@@ -65,6 +78,7 @@ class DealCreate(BaseModel):
     service_name: str = "Business website"
     deal_value: float = Field(..., ge=0)
     stage: StageLiteral = "New"
+    loss_reason: str = ""
     last_contact_date: str = ""
     follow_up_date: str = ""
 
@@ -78,6 +92,7 @@ class DealUpdate(BaseModel):
     service_name: str | None = None
     deal_value: float | None = Field(default=None, ge=0)
     stage: StageLiteral | None = None
+    loss_reason: str | None = None
     last_contact_date: str | None = None
     follow_up_date: str | None = None
 
@@ -159,6 +174,8 @@ class PipelineSummary(BaseModel):
     closed_lost_value: float = Field(
         ..., description="Total Closed-Lost deal value, rounded to 2 decimals."
     )
+    win_rate: float = Field(0.0, description="Closed-Won percentage out of decided (Won + Lost) deals.")
+    avg_deal_value: float = Field(0.0, description="Average deal value across all deals.")
     by_stage: list[StageSummary] = Field(
         ..., description="Pipeline totals for all 6 stages in pipeline order."
     )
@@ -233,8 +250,17 @@ async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSON
 
 
 @app.get("/api/health", tags=["CRM"])
-def health() -> dict[str, str]:
-    return {"status": "ok", "storage": "supabase-postgres" if database_url() else "sqlite"}
+def health(check_db: bool = Query(default=False)) -> dict[str, str]:
+    storage = "supabase-postgres" if database_url() else "sqlite"
+    if not check_db:
+        return {"status": "ok", "storage": storage}
+    try:
+        with db_session() as (conn, _is_pg):
+            conn.execute("SELECT 1").fetchone()
+        return {"status": "ok", "storage": storage, "db": "ok"}
+    except Exception as exc:
+        logger.warning("Database health check failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Database unavailable") from exc
 
 
 @app.get("/api/admin/config", tags=["CRM"])
@@ -249,15 +275,29 @@ def admin_session(request: Request) -> dict:
 
 @app.post("/api/admin/login", tags=["CRM"])
 def admin_login(payload: AdminLoginRequest, request: Request, response: Response) -> dict:
+    check_login_rate_limit(request)
     ident = payload.identifier or payload.username
-    user = authenticate_admin_credentials(ident, payload.password)
+    try:
+        user = authenticate_admin_credentials(ident, payload.password)
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            record_login_failure(request)
+        raise
+    clear_login_failures(request)
     set_admin_cookie(response, request, **user)
     return session_response({"role": "admin", **user})
 
 
 @app.post("/api/admin/google", tags=["CRM"])
 def admin_google_login(payload: GoogleAuthRequest, request: Request, response: Response) -> dict:
-    user = authenticate_admin_google(payload.credential)
+    check_login_rate_limit(request)
+    try:
+        user = authenticate_admin_google(payload.credential)
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            record_login_failure(request)
+        raise
+    clear_login_failures(request)
     set_admin_cookie(response, request, **user)
     return session_response({"role": "admin", **user})
 
@@ -278,15 +318,37 @@ def sync_quotes() -> dict[str, int]:
     with db_session() as (conn, is_pg):
         if not is_pg:
             return {"synced": 0}
-        return {"synced": sync_1a_quotes_pg(conn)}
+        return {"synced": sync_1a_quotes_pg(conn, force=True)}
 
 
 @app.get("/api/deals", tags=["CRM"], dependencies=[Depends(admin_required)])
-def list_deals() -> list[dict]:
+def list_deals(
+    stage: str | None = Query(default=None),
+    source: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    limit: int | None = Query(default=None, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> list[dict]:
     with db_session() as (conn, is_pg):
         if is_pg:
             sync_1a_quotes_pg(conn)
-        rows = conn.execute("SELECT * FROM crm_deals ORDER BY id DESC").fetchall()
+        p = "%s" if is_pg else "?"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if stage:
+            clauses.append(f"stage = {p}")
+            params.append(stage.strip())
+        if source:
+            clauses.append(f"LOWER(source) = LOWER({p})")
+            params.append(source.strip())
+        if q:
+            like = f"%{q.strip()}%"
+            op = "ILIKE" if is_pg else "LIKE"
+            clauses.append(f"(name {op} {p} OR company {op} {p} OR email {op} {p} OR lead_id {op} {p})")
+            params.extend([like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = f"LIMIT {int(limit)} OFFSET {int(offset)}" if limit is not None else ""
+        rows = conn.execute(f"SELECT * FROM crm_deals {where_sql} ORDER BY id DESC {limit_sql}", params).fetchall()
         return enrich_deals_batch(conn, rows, is_pg)
 
 
@@ -299,8 +361,8 @@ def create_deal(payload: DealCreate) -> dict:
         lead_id = next_lead_id(conn, is_pg)
         sql = (
             f"INSERT INTO crm_deals (lead_id, source_quote_id, name, company, email, phone, source, "
-            f"service_name, deal_value, stage, last_contact_date, follow_up_date, created_at, updated_at) "
-            f"VALUES ({p}, NULL, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})"
+            f"service_name, deal_value, stage, loss_reason, last_contact_date, follow_up_date, created_at, updated_at) "
+            f"VALUES ({p}, NULL, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})"
         )
         params = (
             lead_id,
@@ -312,6 +374,7 @@ def create_deal(payload: DealCreate) -> dict:
             payload.service_name.strip() or "Business website",
             payload.deal_value,
             payload.stage,
+            payload.loss_reason.strip(),
             last_contact,
             payload.follow_up_date.strip(),
             ts,
@@ -352,6 +415,8 @@ def update_deal(deal_id: int, payload: DealUpdate) -> dict:
                 f"INSERT INTO crm_activities (deal_id, activity_type, note, created_at) VALUES ({p}, {p}, {p}, {p})",
                 (deal_id, "note", f"Stage moved: {old_stage} -> {updates['stage']}", now_iso()),
             )
+            if is_pg and existing["source_quote_id"]:
+                push_stage_to_1a_quote(conn, existing["source_quote_id"], updates["stage"])
 
         updated = conn.execute(f"SELECT * FROM crm_deals WHERE id = {p}", (deal_id,)).fetchone()
         return enrich_deal(conn, updated, is_pg)
@@ -550,6 +615,8 @@ def list_follow_ups() -> list[dict]:
 async def import_leads_csv(
     file: UploadFile = File(...),
     default_service: str = Form("Business website"),
+    on_duplicate: Literal["skip", "update"] = Form("skip"),
+    auto_convert_dates: bool = Form(False),
 ) -> dict[str, Any]:
     """Bulk-import leads from a UTF-8/UTF-8-SIG CSV file.
 
@@ -665,6 +732,7 @@ async def import_leads_csv(
                 row.get("last_contact_date", ""),
                 "last_contact_date",
                 default=ts[:10],
+                auto_convert_dates=auto_convert_dates,
             )
             if lcd_err:
                 row_errors.append({"row": row_num, "field": "last_contact_date", "message": lcd_err})
@@ -673,6 +741,7 @@ async def import_leads_csv(
                 row.get("follow_up_date", ""),
                 "follow_up_date",
                 default="",
+                auto_convert_dates=auto_convert_dates,
             )
             if fud_err:
                 row_errors.append({"row": row_num, "field": "follow_up_date", "message": fud_err})
@@ -686,23 +755,43 @@ async def import_leads_csv(
             email_key = normalize_email_key(email)
             name_company_key = normalize_name_company_key(name, company)
 
-            if email_key and email_key in existing_emails:
+            is_dup_email = bool(email_key and email_key in existing_emails)
+            is_dup_nc = name_company_key in existing_name_companies
+            if is_dup_email or is_dup_nc:
+                if on_duplicate == "update":
+                    if is_dup_email:
+                        existing_row = conn.execute(
+                            f"SELECT id FROM crm_deals WHERE LOWER(TRIM(email)) = {p} LIMIT 1",
+                            (email_key,),
+                        ).fetchone()
+                    else:
+                        existing_row = conn.execute(
+                            f"SELECT id FROM crm_deals WHERE LOWER(TRIM(name)) = {p} AND LOWER(TRIM(company)) = {p} LIMIT 1",
+                            name_company_key,
+                        ).fetchone()
+                    if existing_row:
+                        did = existing_row["id"] if is_pg else existing_row[0]
+                        conn.execute(
+                            f"UPDATE crm_deals SET deal_value = {p}, stage = {p}, last_contact_date = {p}, "
+                            f"follow_up_date = {p}, updated_at = {p} WHERE id = {p}",
+                            (deal_value, stage, last_contact_date, follow_up_date, ts, did),
+                        )
+                        warnings.append({
+                            "row": row_num,
+                            "field": "email" if is_dup_email else "name,company",
+                            "message": f"Updated existing lead '{name}' at '{company}'.",
+                        })
+                        imported += 1
+                        continue
                 warnings.append(
                     {
                         "row": row_num,
-                        "field": "email",
-                        "message": f"Skipped duplicate lead with existing email '{email}'.",
-                    }
-                )
-                skipped += 1
-                continue
-
-            if name_company_key in existing_name_companies:
-                warnings.append(
-                    {
-                        "row": row_num,
-                        "field": "name,company",
-                        "message": f"Skipped duplicate lead '{name}' at '{company}'.",
+                        "field": "email" if is_dup_email else "name,company",
+                        "message": (
+                            f"Skipped duplicate lead with existing email '{email}'."
+                            if is_dup_email
+                            else f"Skipped duplicate lead '{name}' at '{company}'."
+                        ),
                     }
                 )
                 skipped += 1

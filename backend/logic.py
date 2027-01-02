@@ -40,6 +40,23 @@ QUOTE_STATUS_TO_STAGE: dict[str, str] = {
     "Lost": "Closed-Lost",
 }
 
+STAGE_TO_QUOTE_STATUS: dict[str, str] = {
+    "New": "New",
+    "Contacted": "In review",
+    "Proposal Sent": "Quoted",
+    "Negotiation": "Quoted",
+    "Closed-Won": "Won",
+    "Closed-Lost": "Lost",
+}
+
+_SYSTEM_NOTE_PREFIXES: tuple[str, ...] = (
+    "Stage moved:",
+    "Deal created in stage",
+    "Imported via CSV",
+    "Synced from Project 1A:",
+)
+_ENGAGEMENT_WEIGHTS: dict[str, int] = {"call": 10, "email": 7, "note": 5}
+
 # Seeded from Kaevron Technologies pricing card (Project 1A)
 KAEVRON_SERVICES: list[dict[str, Any]] = [
     {"id": "website", "name": "Business website", "default_inr": 75000},
@@ -69,6 +86,7 @@ def compute_lead_score(
     activity_count: int,
     stage: str,
     today: date | None = None,
+    activities: list[dict[str, Any]] | None = None,
 ) -> dict[str, int]:
     """Compute 0-100 lead score: deal size (40) + recency (30) + engagement (30)."""
     if stage == "Closed-Lost":
@@ -89,7 +107,18 @@ def compute_lead_score(
         else:
             recency_score = 0
 
-    engagement_score = min(30, max(0, activity_count * 8))
+    if activities is not None:
+        eng_pts = 0
+        for act in activities:
+            note = str(act.get("note") or "").strip().lower()
+            if any(note.startswith(p.lower()) for p in _SYSTEM_NOTE_PREFIXES):
+                continue
+            atype = str(act.get("activity_type") or "note").lower()
+            eng_pts += _ENGAGEMENT_WEIGHTS.get(atype, 5)
+        engagement_score = min(30, max(0, eng_pts))
+    else:
+        engagement_score = min(30, max(0, activity_count * 8))
+
     total = min(100, size_score + recency_score + engagement_score)
     return {
         "total": total,
@@ -164,12 +193,21 @@ def compute_pipeline_summary(deals: list[dict[str, Any]]) -> dict[str, Any]:
         src["won_revenue"] = round(src["won_revenue"], 2)
         src["conversion_rate"] = round((src["won_deals"] / total) * 100, 1) if total else 0.0
 
+    won_count = by_stage["Closed-Won"]["count"]
+    lost_count = by_stage["Closed-Lost"]["count"]
+    decided_count = won_count + lost_count
+    win_rate = round((won_count / decided_count) * 100, 1) if decided_count else 0.0
+    total_val = sum(float(d["deal_value"]) for d in deals)
+    avg_deal_value = round(total_val / len(deals), 2) if deals else 0.0
+
     return {
         "total_deals": len(deals),
         "open_pipeline_value": round(open_pipeline_total, 2),
         "weighted_pipeline_value": round(weighted_pipeline_total, 2),
         "closed_won_revenue": round(won_revenue_total, 2),
         "closed_lost_value": round(lost_revenue_total, 2),
+        "win_rate": win_rate,
+        "avg_deal_value": avg_deal_value,
         "by_stage": list(by_stage.values()),
         "by_source": sorted(
             by_source.values(),
@@ -319,11 +357,22 @@ def validate_csv_stage(raw: str) -> tuple[str | None, str | None, str | None]:
     return canonical, warning, None
 
 
-def validate_csv_iso_date(raw: str, field_name: str, default: str = "") -> tuple[str | None, str | None]:
-    """Validate a strict YYYY-MM-DD date string. Returns (normalized_date, error_message)."""
+def validate_csv_iso_date(
+    raw: str,
+    field_name: str,
+    default: str = "",
+    auto_convert_dates: bool = False,
+) -> tuple[str | None, str | None]:
+    """Validate YYYY-MM-DD (or convert DD-MM-YYYY / YYYY/MM/DD when auto_convert_dates=True)."""
     cleaned = (raw or "").strip()
     if not cleaned:
         return default, None
+    if auto_convert_dates and not _ISO_DATE_RE.match(cleaned):
+        for fmt in ("%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+            try:
+                return datetime.strptime(cleaned, fmt).date().isoformat(), None
+            except ValueError:
+                continue
     if not _ISO_DATE_RE.match(cleaned):
         return None, f"Invalid {field_name} '{cleaned}': expected ISO date format YYYY-MM-DD."
     try:

@@ -1164,6 +1164,102 @@ class TestAdminAuth(unittest.TestCase):
             self.assertTrue(res.json()["authenticated"])
             self.assertEqual(self.client.get("/api/deals").status_code, 200)
 
+    def test_login_rate_limiting_returns_429(self) -> None:
+        from backend.auth import _FAILED_LOGINS
+
+        _FAILED_LOGINS.clear()
+        for _ in range(10):
+            r = self.client.post("/api/admin/login", json={"identifier": "admin", "password": "wrong"})
+            self.assertEqual(r.status_code, 401)
+        blocked = self.client.post("/api/admin/login", json={"identifier": "admin", "password": "wrong"})
+        self.assertEqual(blocked.status_code, 429)
+        _FAILED_LOGINS.clear()
+
+
+class TestProductionEnhancements(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "DATABASE_URL": "",
+                "CRM_DB_PATH": str(Path(self.tmp_dir.name) / "prod_enh.sqlite3"),
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        from backend.main import app
+
+        self.client_ctx = TestClient(app)
+        self.client = self.client_ctx.__enter__()
+        self.client.post(
+            "/api/admin/login",
+            json={"identifier": os.getenv("QN_ADMIN_USER", "admin"), "password": os.getenv("QN_ADMIN_PASSWORD", "demo-change-me")},
+        )
+
+    def tearDown(self) -> None:
+        self.client_ctx.__exit__(None, None, None)
+        self.env_patch.stop()
+        self.tmp_dir.cleanup()
+
+    def test_deep_health_and_deal_filters(self) -> None:
+        h = self.client.get("/api/health?check_db=1")
+        self.assertEqual(h.status_code, 200)
+        self.assertEqual(h.json()["db"], "ok")
+
+        d1 = self.client.post("/api/deals", json={"name": "Alice", "company": "Alpha", "source": "Referral", "deal_value": 100000, "stage": "Closed-Won"}).json()
+        self.client.post("/api/deals", json={"name": "Bob", "company": "Beta", "source": "LinkedIn", "deal_value": 50000, "stage": "Closed-Lost", "loss_reason": "Budget"})
+
+        filtered = self.client.get("/api/deals?stage=Closed-Won&q=Alpha").json()
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0]["id"], d1["id"])
+
+        summary = self.client.get("/api/pipeline/summary").json()
+        self.assertEqual(summary["win_rate"], 50.0)
+        self.assertEqual(summary["avg_deal_value"], 75000.0)
+
+    def test_smart_engagement_scoring_excludes_system_notes(self) -> None:
+        d = self.client.post("/api/deals", json={"name": "Cara", "company": "Gamma", "deal_value": 100000, "stage": "New"}).json()
+        # Only system note ("Deal created in stage 'New'") -> engagement should be 0
+        self.assertEqual(d["score_breakdown"]["engagement"], 0)
+
+        # Log a call (+10) and email (+7) -> engagement should be 17
+        self.client.post(f"/api/deals/{d['id']}/activities", json={"activity_type": "call", "note": "Intro call"})
+        after = self.client.post(f"/api/deals/{d['id']}/activities", json={"activity_type": "email", "note": "Sent deck"}).json()
+        self.assertEqual(after["score_breakdown"]["engagement"], 17)
+
+    def test_csv_auto_convert_dates_and_duplicate_update(self) -> None:
+        csv_1 = (
+            "name,company,email,phone,source,deal value,stage,last contact date\n"
+            "Test A,Comp A,testa@example.com,9888888888,Website,100000,New,27-12-2026\n"
+        )
+        res1 = self.client.post(
+            "/api/leads/import",
+            files={"file": ("leads.csv", csv_1.encode("utf-8"), "text/csv")},
+            data={"default_service": "AI chatbot", "auto_convert_dates": "true"},
+        )
+        self.assertEqual(res1.status_code, 200)
+        self.assertEqual(res1.json()["imported"], 1)
+        deal = self.client.get("/api/deals?q=Comp%20A").json()[0]
+        self.assertEqual(deal["service_name"], "AI chatbot")
+        self.assertEqual(deal["last_contact_date"], "2026-12-27")
+
+        # Re-import with on_duplicate=update and higher deal_value + stage
+        csv_2 = (
+            "name,company,email,phone,source,deal value,stage,last contact date\n"
+            "Test A,Comp A,testa@example.com,9888888888,Website,150000,Proposal Sent,2026-12-29\n"
+        )
+        res2 = self.client.post(
+            "/api/leads/import",
+            files={"file": ("leads.csv", csv_2.encode("utf-8"), "text/csv")},
+            data={"on_duplicate": "update"},
+        )
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.json()["imported"], 1)
+        updated = self.client.get("/api/deals?q=Comp%20A").json()[0]
+        self.assertEqual(updated["deal_value"], 150000.0)
+        self.assertEqual(updated["stage"], "Proposal Sent")
+
 
 if __name__ == "__main__":
     unittest.main()

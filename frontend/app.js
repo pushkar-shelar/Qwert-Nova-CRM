@@ -1745,6 +1745,7 @@ function wireEvents() {
       form.append("file", state.pendingCsvFile);
       const chosenService = document.getElementById("csv-default-service")?.value;
       if (chosenService) form.append("default_service", chosenService);
+      form.append("auto_convert_dates", "true");
       const res = await api("/api/leads/import", { method: "POST", body: form });
       const details = [];
       if (Array.isArray(res.errors)) {

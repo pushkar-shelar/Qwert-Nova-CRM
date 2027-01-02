@@ -21,6 +21,35 @@ load_env()
 
 ADMIN_COOKIE = "qn_crm_admin"
 SESSION_SECONDS = 8 * 3600
+_LOGIN_WINDOW_SECONDS = 15 * 60
+_MAX_LOGIN_ATTEMPTS = 10
+_FAILED_LOGINS: dict[str, list[float]] = {}
+
+
+def _client_key(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    return fwd or (request.client.host if request.client else "unknown")
+
+
+def check_login_rate_limit(request: Request) -> None:
+    key = _client_key(request)
+    now = time.monotonic()
+    recent = [t for t in _FAILED_LOGINS.get(key, []) if (now - t) < _LOGIN_WINDOW_SECONDS]
+    _FAILED_LOGINS[key] = recent
+    if len(recent) >= _MAX_LOGIN_ATTEMPTS:
+        raise HTTPException(status_code=429, detail="Too many failed login attempts. Try again in 15 minutes.")
+
+
+def record_login_failure(request: Request) -> None:
+    key = _client_key(request)
+    now = time.monotonic()
+    recent = [t for t in _FAILED_LOGINS.get(key, []) if (now - t) < _LOGIN_WINDOW_SECONDS]
+    recent.append(now)
+    _FAILED_LOGINS[key] = recent
+
+
+def clear_login_failures(request: Request) -> None:
+    _FAILED_LOGINS.pop(_client_key(request), None)
 
 
 def _session_secret() -> str:

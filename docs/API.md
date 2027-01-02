@@ -8,9 +8,17 @@ This reference documents the five Member 3 API endpoints verified against [backe
 
 ## Authentication & API Keys
 
-- **Client authentication:** **None.** All CRM endpoints are currently unauthenticated.
-- **Server-side Gemini API key:** `GEMINI_API_KEY` is read exclusively from the server environment (`.env` or host environment). Clients never send an API key header. When configured, the backend sends it to the Gemini REST API in the `x-goog-api-key` header (never as a URL query parameter).
-- **Database mode:** When `DATABASE_URL` is set, endpoints use Supabase Postgres (and `GET /api/follow-ups` and `GET /api/pipeline/summary` call `sync_1a_quotes_pg()` before querying). Without `DATABASE_URL`, local SQLite (`data/crm.sqlite3` or `CRM_DB_PATH`) is used.
+- **Admin-only cookie authentication:** All CRM endpoints (`/api/meta`, `/api/deals*`, `/api/pipeline/summary`, `/api/follow-ups`, `/api/leads/*`, `/api/sync-quotes`) require a valid HMAC-SHA256 signed HTTP-only admin cookie (`qn_crm_admin`), returning `401` when unauthenticated.
+  - `GET /api/admin/config` — returns `{ "googleClientId": "..." }`.
+  - `GET /api/admin/session` — returns current admin session state (`authenticated`, `role`, `email`, `name`, `username`).
+  - `POST /api/admin/login` — authenticates via `identifier` + `password` (against `.env` or Supabase `portal_users` with `role='admin'`); returns `403` for non-admin accounts and `429` after 10 failed attempts in 15 minutes.
+  - `POST /api/admin/google` — verifies Google ID token and restricts access to admin emails/`portal_users` (`403` otherwise).
+  - `POST /api/admin/logout` — clears the `qn_crm_admin` cookie.
+- **Health check:** `GET /api/health` (add `?check_db=1` for a live `SELECT 1` DB probe).
+- **Filtering & Pagination:** `GET /api/deals` supports optional `?stage=...&source=...&q=...&limit=...&offset=...`.
+- **CSV Import Options:** `POST /api/leads/import` supports optional form fields `default_service`, `on_duplicate` (`skip` | `update`), and `auto_convert_dates` (`false` | `true` for `DD-MM-YYYY`).
+- **Server-side Gemini API key:** `GEMINI_API_KEY` is read exclusively from the server environment. Clients never send an API key header.
+- **Database mode:** When `DATABASE_URL` is set, endpoints use Supabase Postgres (debounced `sync_1a_quotes_pg()` pulls new & updated `quote_requests`, and CRM stage updates push back to `quote_requests`). Without `DATABASE_URL`, local SQLite (`data/crm.sqlite3` or `CRM_DB_PATH`) is used.
 
 ---
 

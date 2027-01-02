@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from .logic import QUOTE_STATUS_TO_STAGE, compute_lead_score
+from .logic import QUOTE_STATUS_TO_STAGE, STAGE_TO_QUOTE_STATUS, compute_lead_score
+
+_LAST_SYNC_TS: float = 0.0
+_SYNC_TTL_SECONDS: float = 20.0
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = Path("/tmp/crm.sqlite3") if os.getenv("VERCEL") else ROOT_DIR / "data" / "crm.sqlite3"
@@ -110,9 +114,10 @@ def init_db() -> None:
                 )
                 """
             )
+            conn.execute("ALTER TABLE crm_deals ADD COLUMN IF NOT EXISTS loss_reason TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_crm_deals_stage ON crm_deals(stage)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_crm_activities_deal_id ON crm_activities(deal_id, id DESC)")
-            sync_1a_quotes_pg(conn)
+            sync_1a_quotes_pg(conn, force=True)
         return
 
     with get_sqlite_conn() as conn:
@@ -130,6 +135,7 @@ def init_db() -> None:
                 service_name TEXT NOT NULL DEFAULT 'Business website',
                 deal_value REAL NOT NULL DEFAULT 0,
                 stage TEXT NOT NULL DEFAULT 'New',
+                loss_reason TEXT NOT NULL DEFAULT '',
                 last_contact_date TEXT NOT NULL DEFAULT '',
                 follow_up_date TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
@@ -146,6 +152,9 @@ def init_db() -> None:
             );
             """
         )
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(crm_deals)").fetchall()}
+        if "loss_reason" not in cols:
+            conn.execute("ALTER TABLE crm_deals ADD COLUMN loss_reason TEXT NOT NULL DEFAULT ''")
 
 
 def _ph(is_pg: bool) -> str:
@@ -169,8 +178,14 @@ def _extract_quote_deal_value(row: dict[str, Any], payload: dict[str, Any]) -> f
     return 0.0
 
 
-def sync_1a_quotes_pg(conn: Any) -> int:
+def sync_1a_quotes_pg(conn: Any, force: bool = False) -> int:
     """Sync Project 1A quotes from Supabase (`quote_requests` or `quotes`) into `crm_deals`."""
+    global _LAST_SYNC_TS
+    now_mono = time.monotonic()
+    if not force and (now_mono - _LAST_SYNC_TS) < _SYNC_TTL_SECONDS:
+        return 0
+    _LAST_SYNC_TS = now_mono
+
     has_quote_requests = conn.execute(
         "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'quote_requests'"
     ).fetchone()
@@ -292,6 +307,41 @@ def sync_1a_quotes_pg(conn: Any) -> int:
     return synced
 
 
+def push_stage_to_1a_quote(conn: Any, source_quote_id: int | None, new_stage: str) -> bool:
+    """Two-way sync: propagate CRM stage changes back to Project 1A's `quote_requests` in Supabase."""
+    if not source_quote_id:
+        return False
+    target_status = STAGE_TO_QUOTE_STATUS.get(new_stage)
+    if not target_status:
+        return False
+    has_qr = conn.execute(
+        "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'quote_requests'"
+    ).fetchone()
+    if not has_qr:
+        return False
+    row = conn.execute(
+        "SELECT payload FROM quote_requests WHERE quote_number = %s",
+        (source_quote_id,),
+    ).fetchone()
+    if not row:
+        return False
+    ts = now_iso()
+    payload = row["payload"] if isinstance(row["payload"], dict) else json.loads(row["payload"] or "{}")
+    if isinstance(payload, dict):
+        payload["status"] = target_status
+        payload["updatedAt"] = ts
+        conn.execute(
+            "UPDATE quote_requests SET status = %s, updated_at = %s, payload = %s WHERE quote_number = %s",
+            (target_status, ts, json.dumps(payload), source_quote_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE quote_requests SET status = %s, updated_at = %s WHERE quote_number = %s",
+            (target_status, ts, source_quote_id),
+        )
+    return True
+
+
 @contextmanager
 def db_session() -> Iterator[tuple[Any, bool]]:
     url = database_url()
@@ -340,6 +390,7 @@ def enrich_deals_batch(conn: Any, rows: list[Any], is_pg: bool) -> list[dict[str
             last_contact_date=deal["last_contact_date"],
             activity_count=len(activities),
             stage=deal["stage"],
+            activities=activities,
         )
         deal["lead_score"] = score["total"]
         deal["score_breakdown"] = score
