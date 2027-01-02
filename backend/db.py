@@ -179,20 +179,44 @@ def sync_1a_quotes_pg(conn: Any) -> int:
     ).fetchone()
 
     if has_quote_requests:
-        # Backfill deal_value for previously synced rows if they were imported as 0
-        zero_rows = conn.execute(
+        # 1. Update already-synced deals when quote_requests has a newer updated_at
+        synced_rows = conn.execute(
             """
-            SELECT d.id AS deal_id, q.estimated_min, q.estimated_max, q.payload
+            SELECT d.id AS deal_id, d.stage AS crm_stage, d.deal_value AS crm_value,
+                   d.updated_at AS crm_updated_at,
+                   q.status, q.updated_at AS q_updated_at, q.created_at AS q_created_at,
+                   q.estimated_min, q.estimated_max, q.payload
             FROM crm_deals d
             JOIN quote_requests q ON q.quote_number = d.source_quote_id
-            WHERE d.deal_value = 0
             """
         ).fetchall()
-        for zr in zero_rows:
-            zp = zr["payload"] if isinstance(zr["payload"], dict) else json.loads(zr["payload"] or "{}")
-            val = _extract_quote_deal_value(zr, zp)
-            if val > 0:
-                conn.execute("UPDATE crm_deals SET deal_value = %s WHERE id = %s", (val, zr["deal_id"]))
+        for sr in synced_rows:
+            sp = sr["payload"] if isinstance(sr["payload"], dict) else json.loads(sr["payload"] or "{}")
+            new_val = _extract_quote_deal_value(sr, sp)
+            new_stage = QUOTE_STATUS_TO_STAGE.get(sr["status"], sr["crm_stage"])
+            q_updated = str(sr["q_updated_at"] or sr["q_created_at"] or "")
+            crm_updated = str(sr["crm_updated_at"] or "")
+
+            needs_backfill = sr["crm_value"] == 0 and new_val > 0
+            quote_is_newer = bool(q_updated and q_updated > crm_updated)
+            if not (needs_backfill or (quote_is_newer and (new_stage != sr["crm_stage"] or new_val != sr["crm_value"]))):
+                continue
+
+            conn.execute(
+                "UPDATE crm_deals SET stage = %s, deal_value = %s, last_contact_date = %s, updated_at = %s WHERE id = %s",
+                (
+                    new_stage if quote_is_newer else sr["crm_stage"],
+                    new_val if new_val > 0 else sr["crm_value"],
+                    q_updated[:10] if quote_is_newer and q_updated else str(sr["crm_updated_at"] or "")[:10],
+                    q_updated if quote_is_newer else crm_updated,
+                    sr["deal_id"],
+                ),
+            )
+            if quote_is_newer and new_stage != sr["crm_stage"]:
+                conn.execute(
+                    "INSERT INTO crm_activities (deal_id, activity_type, note, created_at) VALUES (%s, %s, %s, %s)",
+                    (sr["deal_id"], "note", f"Synced from Project 1A: {sr['crm_stage']} -> {new_stage}", q_updated or now_iso()),
+                )
 
         rows = conn.execute(
             """
