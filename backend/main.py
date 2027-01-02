@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -547,7 +547,10 @@ def list_follow_ups() -> list[dict]:
         },
     },
 )
-async def import_leads_csv(file: UploadFile = File(...)) -> dict[str, Any]:
+async def import_leads_csv(
+    file: UploadFile = File(...),
+    default_service: str = Form("Business website"),
+) -> dict[str, Any]:
     """Bulk-import leads from a UTF-8/UTF-8-SIG CSV file.
 
     Normalizes headers (strips BOM/whitespace, lowercases, collapses whitespace/hyphens to `_`)
@@ -730,7 +733,7 @@ async def import_leads_csv(file: UploadFile = File(...)) -> dict[str, Any]:
                 email,
                 row.get("phone", ""),
                 row.get("source", "") or "CSV Import",
-                row.get("service_name", "") or "Business website",
+                row.get("service_name", "") or (default_service.strip() or "Business website"),
                 deal_value,
                 stage,
                 last_contact_date,

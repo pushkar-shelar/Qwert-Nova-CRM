@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=6" />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -470,6 +470,10 @@
           <span class="dropzone-badge" data-icon="file-spreadsheet"></span>
           <h2 class="dropzone-title">Drop your CSV file here</h2>
           <p class="dropzone-sub">UTF-8 encoded CSV matching the locked lead schema</p>
+          <div class="csv-service-picker">
+            <label for="csv-default-service">Default Service:</label>
+            <select id="csv-default-service" class="dark-input"></select>
+          </div>
           <div class="dropzone-actions">
             <button id="btn-select-csv" class="btn btn-primary" type="button">
               <span class="btn-ico" data-icon="upload"></span>
@@ -492,6 +496,7 @@
             <code class="schema-pill">deal value</code>
             <code class="schema-pill">stage</code>
             <code class="schema-pill">last contact date</code>
+            <code class="schema-pill">service_name</code>
           </div>
         </article>
 
@@ -761,6 +766,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=6"></script>
 </body>
 </html>

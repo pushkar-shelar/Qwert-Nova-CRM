@@ -1999,3 +1999,19 @@ textarea.dark-input {
   color: #fca5a5;
   border-color: rgba(239, 68, 68, 0.35);
 }
+
+.csv-service-picker {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin: 0 auto 14px;
+  max-width: 380px;
+}
+
+.csv-service-picker label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #cbd5e1;
+  white-space: nowrap;
+}

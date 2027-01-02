@@ -354,6 +354,16 @@ function populateFilterDropdowns() {
 
 function populateServiceOptions() {
   const select = document.getElementById("new-deal-service");
+  const csvSelect = document.getElementById("csv-default-service");
+  if (csvSelect && csvSelect.options.length === 0 && state.services.length) {
+    for (const svc of state.services) {
+      const opt = document.createElement("option");
+      opt.value = svc.name;
+      opt.textContent = svc.name;
+      csvSelect.appendChild(opt);
+    }
+    csvSelect.addEventListener("click", (e) => e.stopPropagation());
+  }
   if (!select || select.options.length > 0 || !state.services.length) return;
 
   for (const svc of state.services) {
@@ -1704,9 +1714,10 @@ function wireEvents() {
 
   document.getElementById("btn-download-template").addEventListener("click", (e) => {
     e.stopPropagation();
+    const chosenService = document.getElementById("csv-default-service")?.value || "Business website";
     const sample =
-      "name,company,email,phone,source,deal value,stage,last contact date\n" +
-      "Neha Verma,Apex Manufacturing,neha@apexmfg.example,+91-98111-22001,Website,120000,New,2026-12-27\n";
+      "name,company,email,phone,source,deal value,stage,last contact date,service_name\n" +
+      `Neha Verma,Apex Manufacturing,neha@apexmfg.example,+91-98111-22001,Website,120000,New,2026-12-27,${chosenService}\n`;
     const blob = new Blob([sample], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -1732,6 +1743,8 @@ function wireEvents() {
     try {
       const form = new FormData();
       form.append("file", state.pendingCsvFile);
+      const chosenService = document.getElementById("csv-default-service")?.value;
+      if (chosenService) form.append("default_service", chosenService);
       const res = await api("/api/leads/import", { method: "POST", body: form });
       const details = [];
       if (Array.isArray(res.errors)) {
